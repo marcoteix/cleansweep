@@ -16,7 +16,7 @@ by the combined read count of the alleles in ``S``:
 so an allele whose share of the combination falls below ``min_af`` is treated as
 sequencing error within that combination. Microdiversity partitions the target strain's
 total depth of coverage among its co-existing alleles, so each allowed combination is
-scored by the Negative Binomial likelihood of the *summed* read count of its alleles
+scored by the Negative Binomial likelihood of the summed read count of its alleles
 under the query coverage distribution:
 
     log L(S) = NB.logpmf( sum_{i in S} n_i ; mu = coverage, alpha )
