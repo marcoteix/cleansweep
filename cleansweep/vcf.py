@@ -20,6 +20,25 @@ _BASES = ["A", "C", "G", "T"]
 _BASE_INDEX = {b: i for i, b in enumerate(_BASES)}
 _BC_COLS = ["bc_A", "bc_C", "bc_G", "bc_T"]
 
+IUPAC_CODES = {
+    "A": "A",
+    "C": "C",
+    "G": "G",
+    "T": "T",
+    "N": "N",
+    "AG": "R",
+    "CT": "Y",
+    "CG": "S",
+    "AT": "W",
+    "GT": "K",
+    "AC": "M",
+    "CGT": "B",
+    "AGT": "D",
+    "ACT": "H",
+    "ACG": "V",
+    ".": ".",
+    "-": "-",
+}
 
 @dataclass
 class VCF:
@@ -37,7 +56,7 @@ class VCF:
         include: Union[str, None]=None,
         exclude: Union[str, None]=None,
         add_base_counts: bool = True,
-        collapse: bool = True
+        collapse: bool = False
     ) -> pd.DataFrame:
         """Filters a VCF file (compressed or uncompressed) with bcftools. Requires bcftools.
 
@@ -48,6 +67,9 @@ FILTER field are included; all others are excluded. If None, includes all values
 None, no filters are applied. Defaults to None.
             exclude (Union[str, None], optional): bcftools expression defining records to exclude. If \
 None, no filters are applied. Defaults to None.
+            collapse (bool, optional): If True, collapse sites written on several lines (one per \
+ALT allele) into one row per site. Only used to read Pilon VCFs. CleanSweep's own VCFs and the \
+collection module need the lines kept apart. Defaults to False.
         """
 
         filters_cmd = ["-f"] + list(filters) if filters is not None else []
@@ -399,6 +421,29 @@ def _has_info_flag(s: str, flag: str, delim: str = ";") -> bool:
 
     return flag in [field.split("=")[0] for field in s.split(delim)]
 
+def remove_vcf_header_samples(header: str, samples: List[str]) -> str:
+    """Removes the given sample columns from the #CHROM line of a raw VCF header string.
+
+    Args:
+        header (str): Raw VCF header, as returned by VCF.get_header().
+        samples (List[str]): Sample names to remove from the #CHROM line.
+
+    Returns:
+        str: Header with the given samples removed from the #CHROM line.
+    """
+
+    if not samples:
+        return header
+
+    lines = header.split("\n")
+    chrom_idx = next(i for i, line in enumerate(lines) if line.startswith("#CHROM"))
+
+    lines[chrom_idx] = "\t".join(
+        f for f in lines[chrom_idx].split("\t") if f not in samples
+    )
+
+    return "\n".join(lines)
+
 def format_vcf_header(
     header: str,
     chrom: Union[None, str, List] = None,
@@ -434,7 +479,6 @@ def format_vcf_header(
             "##FILTER=<ID=LowAltBC,Description=\"Alternate allele depth is too low\">",
             "##FILTER=<ID=LowCov,Description=\"Coverage is too low\">",
             "##INFO=<ID=BC,Number=4,Type=Integer,Description=\"Base counts\">",
-            "##INFO=<ID=ORGFILT,Number=1,Type=String,Description=\"Original FILTER flag in the input VCF\">",
             "##INFO=<ID=CSP,Number=1,Type=Integer,Description=\"CleanSweep likelihood ratio for a variant being present in the query strain, log transformed\">",
             "##INFO=<ID=RD,Number=1,Type=Integer,Description=\"Reference allele base count\">",
             "##INFO=<ID=AD,Number=1,Type=Integer,Description=\"Alternate allele base count for this ALT allele\">",
@@ -443,6 +487,7 @@ def format_vcf_header(
             "##INFO=<ID=LLR,Number=1,Type=Float,Description=\"Log-likelihood ratio between the most likely and second most likely combination of alleles\">",
             "##INFO=<ID=PMULTI,Number=1,Type=Float,Description=\"Probability that the site is multiallelic (microdiversity)\">",
             "##INFO=<ID=MULTI,Number=0,Type=Flag,Description=\"Site called multiallelic by CleanSweep\">",
+            "##INFO=<ID=PILON,Number=1,Type=String,Description=\"Original Pilon/variant caller FILTER flag\">"
         ]
         if add_filters
         else []

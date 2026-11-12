@@ -58,6 +58,7 @@ command \"{' '.join(cmd)}\". Got the following error: {rc.stdout}."
             vcf_df = VCF(output).read(
                 chrom = query, 
                 exclude = ["\'INFO/AC = 0 & REF!=\".\"\'"],
+                collapse = True,
             )
             logging.debug(
                 f"The augmented VCF has {len(vcf_df)} variants."

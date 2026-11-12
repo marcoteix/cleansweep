@@ -19,6 +19,7 @@ class InputLoader:
         return VCF(vcf).read(
             chrom=query, 
             exclude = "\'INFO/AC = 0 & REF!=\".\" & ALT!=\".\"\'",
+            collapse = True,
             **kwargs
         )
 

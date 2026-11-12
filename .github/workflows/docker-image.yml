@@ -2,13 +2,6 @@ name: Docker Image CI
 
 on:
   push:
-  merge_group:
-  pull_request:
-    branches:
-      - main
-  release:
-    types:
-      - created
 
 jobs:
 
