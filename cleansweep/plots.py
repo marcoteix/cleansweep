@@ -1,260 +1,192 @@
-import matplotlib.pyplot as plt 
-from matplotlib.ticker import PercentFormatter
-import seaborn as sns
-from dataclasses import dataclass 
-from typing import Tuple, Union
+"""
+Plots of ``cleansweep inspect``.
+
+- :class:`AlleleDepthsPlot`: reference vs alt allele depth of the lines at positions with
+  candidate alleles, coloured by FILTER (optionally one panel per METHOD).
+- :class:`QueryDepthsPlot`: the filtered depths of the gap positions drawn, with the fitted
+  negative binomial of the target's depth of coverage and the central bounds (from the .csp).
+- :class:`BackgroundDepthsPlot`: the alt depths of the background sites, with their KDE.
+"""
+
 from abc import ABC, abstractmethod
-from cleansweep.typing import File
-from cleansweep.filter import VCFFilter
-from typing_extensions import Self
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
-import joblib
+from scipy import stats as sps
+import seaborn as sns
+
+from cleansweep.summary import FilterSummary
+from cleansweep.typing import File
+
+#: FILTER values, in plotting order.
+FILTER_ORDER = ["PASS", "LowRefBC", "FAIL", "RefVar", "NoCall", "LowMQ", "LowAltBC", "LowCov"]
+
 
 @dataclass
 class Plot(ABC):
+    """
+    A figure.
 
-    figsize: Tuple[int, int] = (6,5)
-    rows: int = 1
-    columns: int = 1
+    Parameters
+    ----------
+    figsize : tuple of int
+        Figure size, in inches. Defaults to (6, 5).
+    """
+
+    figsize: Tuple[int, int] = (6, 5)
+
+    def new_axes(self, n_columns: int = 1):
+        """A new figure with n_columns panels, in CleanSweep's style."""
+        sns.set_theme(context="talk", style="whitegrid")
+        self.figure, axes = plt.subplots(1, n_columns, constrained_layout=True,
+                                         figsize=(self.figsize[0] * n_columns, self.figsize[1]),
+                                         squeeze=False, sharey=True)
+        return axes[0]
 
     @abstractmethod
-    def plot(
-        self,
-        ax: Union[plt.Axes, None]
-    ) -> plt.Axes:
+    def plot(self, *args, **kwargs):
+        """Draw the plot."""
 
-        sns.set_theme("talk")
-        sns.set_style("whitegrid")
+    def save(self, path: File) -> "Plot":
+        """
+        Save the figure, and close it.
 
-        # If no axes were provided, create
-        if ax is None:
-            _, ax = plt.subplots(
-                self.rows,
-                self.columns,
-                constrained_layout = True,
-                figsize = self.figsize
-            )
-
-        return ax 
-
-    def save(
-        self,
-        path: File
-    ) -> Self: 
-        
-        plt.savefig(path)
-        plt.show()
-
+        Parameters
+        ----------
+        path : str or Path
+            Output file; the format follows the extension.
+        """
+        self.figure.savefig(path, bbox_inches="tight")
         return self
-    
-    def config_axes(
-        self,
-        ax: plt.Axes, 
-        *, 
-        move_legend: bool = True,
-        legend_title = None,  
-        grid: bool = True, 
-        xlabel = None, 
-        ylabel = None, 
-        xlog: bool = False, 
-        ylog: bool = False,
-        xrotation = None, 
-        ypercent: bool = False, 
-        title = None, 
-        xlim = None, 
-        ylim = None,
-        xticks = None,
-        xticklabels = None,
-        yticks = None,
-        yticklabels = None,
-        despine: bool = True
-    ):
 
-        if despine: 
-            sns.despine(ax=ax)
-
-        if not ax.get_legend() is None: 
-            if move_legend: 
-                ax.legend()
-
-            sns.move_legend(
-                ax, 
-                loc="center left", 
-                bbox_to_anchor=(1, 0.5), 
-                frameon=False, 
-                title=legend_title
-            )
-
-        elif not ax.get_legend() is None:
-            sns.move_legend(
-                ax, 
-                loc="best", 
-                frameon=False, 
-                title=legend_title
-            )
-
-
-        if grid: 
-            ax.grid(alpha=.1)
-
-        ax.set(
-            ylabel = ylabel, 
-            xlabel = xlabel, 
-            title = title
-        )
-
-        if xlog: 
-            ax.set_xscale("log")
-
-        if ylog: 
-            ax.set_yscale("log")
-
-        if xticks is None:
-            xticks = ax.get_xticks()
-        if xticklabels is None:
-            xticklabels = xticks 
-        
-        if yticks is None:
-            yticks = ax.get_yticks()
-        if yticklabels is None:
-            yticklabels = yticks
-        
-        if xrotation: 
-            ax.set_xticks(
-                ax.get_xticks(), 
-                ax.get_xticklabels(), 
-                va="top", 
-                ha="right" if xrotation != 90 else "center", 
-                rotation=xrotation
-            )
-
-        if xlim is not None: ax.set_xlim(xlim)
-        if ylim is not None: ax.set_ylim(ylim)
-
-        if ypercent: 
-            ax.yaxis.set_major_formatter(
-                PercentFormatter(1, 0)
-            )
-
-        return ax
-    
+    def close(self) -> None:
+        """Close the figure."""
+        plt.close(self.figure)
 
 
 class AlleleDepthsPlot(Plot):
+    """Reference vs alt allele depth, coloured by FILTER."""
 
-    def plot(
-        self, 
-        vcf: pd.DataFrame,
-        *,
-        log: bool = True,
-        ax: Union[plt.Axes, None] = None
-    ) -> plt.Axes:
-        
-        ax = super().plot(ax)
+    def plot(self, variants: pd.DataFrame, *, log: bool = True, by_method: bool = False,
+             title: Optional[str] = None):
+        """
+        Draw the plot.
 
-        self.__validate(vcf)
+        Parameters
+        ----------
+        variants : pandas.DataFrame
+            Lines of the positions with candidate alleles (see
+            :func:`cleansweep.vcf.read_variants`), with columns RD, AD, filter and METHOD.
+        log : bool
+            Log scales (symmetric, so depths of 0 are shown). Defaults to True.
+        by_method : bool
+            One panel per METHOD. Defaults to False.
+        title : str, optional
+            Title.
 
-        sns.scatterplot(
-            vcf,
-            x = "ref_bc",
-            y = "alt_bc",
-            hue = "filter",
-            palette = "Set1",
-            alpha = .3,
-            size = "p_alt",
-            size_norm=(-.01,1),
-            hue_order = [
-                "FAIL",
-                "PASS",
-                "RefVar",
-                "LowAltBC",
-                "LowCov"
-            ],
-            ax = ax
-        )
+        Raises
+        ------
+        ValueError
+            If there are no lines.
+        """
+        if variants.empty:
+            raise ValueError("No lines at positions with candidate alleles to plot.")
+        methods = [method for method in ("LINKAGE", "DEPTH", "MARKER")
+                   if method in set(variants["METHOD"])] if by_method else [None]
+        axes = self.new_axes(len(methods))
+        hue_order = [name for name in FILTER_ORDER if name in set(variants["filter"])]
+        for ax, method in zip(axes, methods):
+            data = variants if method is None else variants[variants["METHOD"] == method]
+            sns.scatterplot(data, x="RD", y="AD", hue="filter", hue_order=hue_order,
+                            palette="Set1", alpha=.5, s=20, ax=ax,
+                            legend=ax is axes[-1])
+            if log:
+                ax.set_xscale("symlog", linthresh=1)
+                ax.set_yscale("symlog", linthresh=1)
+            ax.set(xlabel="Reference allele depth (RD)", ylabel="Alt allele depth (AD)",
+                   title=method if method is not None else (title or ""))
+            sns.despine(ax=ax)
+        if axes[-1].get_legend() is not None:
+            sns.move_legend(axes[-1], loc="center left", bbox_to_anchor=(1, 0.5),
+                            frameon=False, title="FILTER")
+        return axes
 
-        self.config_axes(
-            ax = ax,
-            move_legend = True,
-            legend_title = "CleanSweep\nfilter",
-            xlabel = "Reference allele depth",
-            ylabel = "Alternate allele depth",
-            ylog = log,
-            xlog = log,
-            title = str(vcf.chrom.iloc[0])
-        )
 
+class QueryDepthsPlot(Plot):
+    """The target's depth of coverage at the gaps, with the fitted negative binomial."""
+
+    def plot(self, summary: FilterSummary, *, log: bool = False, bins: Optional[int] = None,
+             title: str = ""):
+        """
+        Draw the plot.
+
+        Parameters
+        ----------
+        summary : FilterSummary
+            The summary of the run (.csp).
+        log : bool
+            Log scale for the counts. Defaults to False.
+        bins : int, optional
+            Histogram bins. Defaults to one per depth.
+        title : str
+            Title.
+        """
+        ax = self.new_axes()[0]
+        coverage = summary.coverage
+        depths = np.asarray(coverage.depths)
+        if bins is None:
+            bins = np.arange(depths.min(), depths.max() + 2) - 0.5 if len(depths) else 10
+        ax.hist(depths, bins=bins, color=".6", label="Gap positions")
+
+        # The fitted NB, scaled to the number of positions
+        support = np.arange(max(int(depths.min()) if len(depths) else 0, 0),
+                            int(depths.max()) + 1 if len(depths) else 1)
+        bin_width = 1 if np.ndim(bins) else (depths.max() - depths.min() + 1) / bins
+        ax.plot(support, sps.nbinom(coverage.r, coverage.p).pmf(support) * len(depths)
+                * bin_width, color="C0", label="Fitted NB")
+        for bound in (coverage.lower_depth, coverage.upper_depth):
+            ax.axvline(bound, linestyle="--", color=".3", linewidth=1)
+        ax.axvline(coverage.mean, color="C3", linewidth=1, label=f"NB mean ({coverage.mean:.1f})")
+        if log:
+            ax.set_yscale("log")
+        ax.set(xlabel="Filtered depth of coverage", ylabel="Positions", title=title)
+        ax.legend(frameon=False, fontsize="small")
+        sns.despine(ax=ax)
         return ax
 
-    def __validate(
-        self,
-        vcf: pd.DataFrame
-    ) -> Self:
-        
-        for attr in [
-            "ref_bc",
-            "alt_bc",
-            "filter",
-            "p_alt",
-            "chrom"
-        ]:
-            if not attr in vcf:
-                raise ValueError(
-                    f"The VCF does not have a \"{attr}\" column."
-                )
-        
-        if not len(vcf):
-            raise ValueError(
-                "Got an empty VCF."
-            )
-        
-        return self
-        
-class QueryDepthsPlot(Plot): 
 
-    def plot(
-        self,
-        cleansweep: File,
-        *,
-        log: bool = True,
-        bins: Union[None, int] = None,
-        title: str = "",
-        ax: Union[plt.Axes, None] = None
-    ) -> plt.Axes:
-        
-        # Load CleanSweep filter
-        cleansweep_obj = joblib.load(
-            cleansweep
-        )
-        
-        ax = super().plot(ax)
+class BackgroundDepthsPlot(Plot):
+    """Alt depths at the background sites, with their kernel density estimate."""
 
-        sns.histplot( 
-            pd.Series(
-                    cleansweep_obj.coverage_estimator.depths
-                ).rename("depths") \
-                .to_frame(),
-            x = "depths",
-            bins = bins if bins else 10,
-            color = ".3",
-            log_scale = log,
-            ax = ax
-        )
+    def plot(self, summary: FilterSummary, *, title: str = ""):
+        """
+        Draw the plot.
 
-        ax.vlines(
-            cleansweep_obj.query_coverage,
-            *ax.get_ylim(),
-            ls = "--",
-            color = ".8",
-            label = "Estimated mean\nquery depth\nof coverage"
-        )
-    
-        self.config_axes(
-            ax = ax,
-            move_legend = False,
-            xlabel = "Depth of coverage",
-            ylabel = "Number of sites",
-            title = title
-        )
+        Parameters
+        ----------
+        summary : FilterSummary
+            The summary of the run (.csp).
+        title : str
+            Title.
 
+        Raises
+        ------
+        ValueError
+            If the summary has no background sites.
+        """
+        depths = pd.to_numeric(summary.background.sites.get("alt_depth"), errors="coerce") \
+            .dropna().to_numpy()
+        if len(depths) == 0:
+            raise ValueError("The summary has no background sites.")
+        ax = self.new_axes()[0]
+        ax.hist(depths, bins=50, density=True, color=".6", label="Background sites")
+        if len(depths) > 1 and np.ptp(depths) > 0:
+            grid = np.linspace(0, depths.max() * 1.1, 400)
+            ax.plot(grid, sps.gaussian_kde(depths)(grid), color="C0", label="KDE")
+        ax.set(xlabel="Filtered alt allele depth", ylabel="Density", title=title)
+        ax.legend(frameon=False, fontsize="small")
+        sns.despine(ax=ax)
         return ax

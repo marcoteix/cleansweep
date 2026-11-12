@@ -1,341 +1,375 @@
-from functools import partial
-import random
-from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
-from sklearn.mixture import BayesianGaussianMixture as DPGMM
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import Pipeline
-import pandas as pd
+"""
+The target strain's depth of coverage.
+
+The gaps (from ``cleansweep prepare``) are the regions of the target that no background
+reference aligns to, so only the target's reads should map there. The depth of coverage at
+the gaps therefore describes the target's depth: a negative binomial (NB) distribution is
+fitted to it, robustly (see :func:`fit_coverage`). The NB is used by the read assignment at
+candidates with markers, by the depth check, and by the model of candidates without markers.
+
+The NB is parametrised as in ``scipy.stats.nbinom``: ``n`` (written r here) and ``p``, with
+mean r (1 - p) / p and variance r (1 - p) / p².
+"""
+
+from dataclasses import dataclass, field
+from time import time
+from typing import Dict, Optional, Sequence
+import warnings
+
 import numpy as np
-from typing import List, Tuple, Union, Collection, Callable, Any
-from cleansweep.vcf import VCF, get_info_value
-from cleansweep.typing import File
-from warnings import warn
+import pandas as pd
 from scipy import stats as sps
-from scipy.stats import rv_continuous, multivariate_normal, norm
-from scipy.optimize import minimize
-from scipy.special import gammaln
-from numpy.typing import ArrayLike
-from dataclasses import dataclass
-import subprocess
-import io
-import logging
 
-class CoverageFilter:
+from cleansweep.reads import ReadFilters, filtered_base_counts
+from cleansweep.typing import File
 
-    def __init__(self, random_state: int = 23):
-        self.random_state = random_state
-    
-    def fit(self, vcf: pd.DataFrame, query_coverage: float, p_threshold: float = .01, **kwargs) -> pd.DataFrame:
-        """Fits a Gaussian Mixture Model with two components to the total_depth of coverage of all 
-        variants. Excludes variants assigned to the component of highest mean. The scale parameter
-        allows for an adjustment of the FDR by altering the threshold of assignment.
-
-        Args:
-            vcf (pd.DataFrame): DataFrame generated from a VCF object. Must have a `total_depth` column
-                or a TD tag in the `info` column.
-            p_threshold (float, optional): Minimum CDF of the estimated total_depth of coverage
-                distribution from correctly called variants for a variant to be included. Controls 
-                the FDR. The default is 0.01.
-
-        Returns:
-            pd.DataFrame: VCF DataFrame with a `coverage_filter` column appended. Excluded 
-                variants have the `coverage_filter` value set to `HighCov`; kept variants have it
-                set to `PASS`.
-        """
-
-        gm = Pipeline([
-            ("scaler", StandardScaler()),
-            ("gmm", GaussianMixture(n_components=2, random_state=self.random_state, **kwargs))
-        ])
-        vcf = self.add_total_depth(vcf)
-        gm.fit(vcf[["total_depth"]].values)
-        preds = pd.Series(gm.predict(vcf[["total_depth"]].values), index=vcf.index)
-
-        # For each component, set it as "to keep" if the probability of observing its mean 
-        # or a smaller value is less than p_threshold, assuming that the coverage of the
-        # query follows a Poisson distribution
-        means = self.get_means(model=gm)
-        distributions = [self.get_distribution(gmm=gm.named_steps["gmm"], include_grp=i) for i in range(2)]
-        distributions = [x for x in distributions if self.score_distribution(distribution=x, 
-            query_coverage=query_coverage, gmm=gm)]
-
-        # Get p-values
-        vcf = vcf.assign(coverage_p = vcf.total_depth.apply(
-            partial(self.get_p, distributions=distributions, gmm=gm)))
-        
-        vcf = vcf.assign(coverage_filter=vcf.coverage_p.lt(p_threshold) \
-            .replace({True: "HighCov", False: "PASS"}))
-
-        if not gm.named_steps["gmm"].converged_:
-            warn(f"The coverage GMM did not converge. Try increasing the number of iterations.")
-        # Keep the GMM object for diagnosis
-        self.coverage_gmm = gm
-
-        return vcf
-    
-    def score_distribution(self, distribution: rv_continuous, query_coverage: float, gmm: Pipeline) -> float:
-
-        # Scale the query coverage
-        query_cov_t = gmm.named_steps["scaler"].transform(np.array([[query_coverage]]))
-        # How extreme is the expected coverage in the distribution?
-        p_val = distribution.cdf(query_cov_t[0,0])
-
-        return p_val>.1
-    
-    def get_p(self, value: Union[int, float, Collection], distributions: Collection[rv_continuous], gmm: Pipeline):
-        
-        # Transform value
-        value_t = gmm.named_steps["scaler"].transform(np.array([[value]]))
-
-        p_vals = [1-distribution.cdf(value_t[0,0]) for distribution in distributions]
-        if not len(p_vals): return 0.0
-        else: return max(p_vals)
-    
-    def get_distribution(self, gmm: GaussianMixture, include_grp: int) -> Any:
-
-        if gmm.means_.shape[1] > 1:
-            means = gmm.means_[include_grp]
-            cov = gmm.covariances_[include_grp]
-            return multivariate_normal(means, cov)
-        else:
-            means = gmm.means_[include_grp][0]
-            sd = gmm.covariances_[include_grp][0][0]
-
-            return norm(means, sd)
-    
-    def filter(self, vcf: pd.DataFrame) -> pd.DataFrame:
-
-        return vcf[vcf.coverage_filter.eq("PASS")]
-    
-    def get_means(self, model: Pipeline) -> List[float]:
-
-        return model.named_steps["scaler"] \
-            .inverse_transform(model.named_steps["gmm"].means_)
-    
-    def add_total_depth(self, vcf: pd.DataFrame):
-
-        if not hasattr(vcf, "total_depth"):
-            return vcf.assign(total_depth=vcf["info"] \
-                .apply(partial(get_info_value, tag="TD", dtype=int)))
-        else: return vcf
 
 @dataclass
-class CoverageEstimator:
+class NegativeBinomialFit:
+    """
+    Result of :func:`fit_negative_binomial`.
 
-    random_state: int = 23
+    Attributes
+    ----------
+    r : float
+        The ``n`` parameter of ``scipy.stats.nbinom``.
+    p : float
+        The ``p`` parameter of ``scipy.stats.nbinom``.
+    converged : bool
+        Whether the optimizer reported success.
+    message : str
+        The optimizer's message.
+    """
 
-    def fit(
-        self,
-        vcf: File,
-        query: str,
-        gaps: pd.DataFrame,
-        n_lines: int = 100000,
-        min_depth: int = 0,
-        **kwargs
-    ) -> float:
+    r: float
+    p: float
+    converged: bool = True
+    message: str = ""
 
-        # Read depths from a VCF file
-        depths = self.read(
-            vcf = vcf,
-            query = query,
-            gaps = gaps,
-            n_lines = n_lines
-        )
 
-        # Remove NaNs
-        depths = depths[~np.isnan(depths)]
-        # Remove low coverage sites
-        depths = depths[depths >= min_depth]
+def fit_negative_binomial(
+    depths: Sequence[int],
+    lower: Optional[int] = None,
+    upper: Optional[int] = None,
+) -> NegativeBinomialFit:
+    """
+    Fit a negative binomial (NB) distribution to depths of coverage by maximum likelihood.
 
-        query_coverage, self.distribution_ = self.estimate(
-            depths,
-            **kwargs
-        )
+    The likelihood is maximized over (log r, logit p) with L-BFGS-B, which keeps r > 0 and
+    0 < p < 1, starting from the method-of-moments estimates.
 
-        return query_coverage
+    With ``lower`` and ``upper``, the depths are those of a truncated NB: only the depths from
+    lower to upper (both included) were kept. The likelihood of each depth is then its NB
+    probability divided by the NB probability of a depth from lower to upper,
 
-    def read(
-        self,
-        vcf: File,
-        query: str,
-        gaps: pd.DataFrame,
-        n_lines: int = 100000
-    ) -> ArrayLike:
-        
-        # Load VCF and downsample
+        P(k | lower ≤ k ≤ upper) = NB(k; r, p) / Σ_{j = lower..upper} NB(j; r, p),
 
-        logging.debug(
-            f"Downsampling {str(vcf)} to {n_lines} lines..."
-        )
-                
-        vcf_df = self.downsample_vcf_depths(
-            vcf = vcf,
-            query = query,
-            gaps = gaps,
-            n_lines = n_lines
-        )
+    and the fitted NB is the distribution before the truncation, so leaving out the tails does
+    not make it narrower.
 
-        logging.debug(
-            f"The downsampled VCF has {len(vcf_df)} variants."
-        )
-        
-        # Exctract depth of coverage at each position
-        self.depths = vcf_df[7].apply(
-            partial(
-                get_info_value,
-                tag = "DP",
-                dtype = int
-            )
-        ).values
+    Parameters
+    ----------
+    depths : sequence of int
+        Depths of coverage (non-negative integers). With lower and upper, every depth must be
+        between them.
+    lower : int, optional
+        Smallest depth kept by the truncation. ``lower`` and ``upper`` are given together, or
+        not at all (no truncation).
+    upper : int, optional
+        Largest depth kept by the truncation.
 
-        logging.debug(
-            f"Got {len(self.depths)} valid depths of coverage."
-        )
+    Returns
+    -------
+    NegativeBinomialFit
+        r and p, and whether the optimizer converged. A warning is raised if it did not.
 
-        return self.depths
-    
-    def estimate(
-        self,
-        depths: ArrayLike,
-        use_mle: bool = False,
-        **kwargs
-    ) -> Tuple[float, Union[None, sps.rv_discrete]]:
+    Raises
+    ------
+    ValueError
+        If only one of lower and upper is given, or a depth is outside them.
+    """
+    from scipy.optimize import minimize
+    from scipy.special import expit, gammaln, logsumexp
 
-        dist = None
+    # The log-likelihood only depends on how often each depth occurs, which makes it fast to
+    # compute for millions of depths
+    values, counts = np.unique(np.asarray(depths, dtype=int), return_counts=True)
 
-        if use_mle:
-            r, p = self._fit_nbinom_mle(depths)
-            logging.debug(f"NB MLE estimates: r = {r:.4f}, p = {p:.4f}")
-            dist = sps.nbinom(r, p)
-            self.r = r
-            self.p = p
+    truncated = lower is not None or upper is not None
+    if truncated:
+        if lower is None or upper is None:
+            raise ValueError("lower and upper must be given together, or both be None.")
+        if values.min() < lower or values.max() > upper:
+            raise ValueError("Every depth must be between lower and upper.")
+        # Every depth a truncated NB can give
+        support = np.arange(lower, upper + 1)
 
-        return np.median(depths), dist
+    def log_pmf(k: np.ndarray, r: float, p: float) -> np.ndarray:
+        """log NB(k; r, p) = log Γ(k + r) - log Γ(r) - log k! + r log p + k log(1 - p)"""
+        return gammaln(k + r) - gammaln(r) - gammaln(k + 1) + r * np.log(p) + k * np.log1p(-p)
 
-    def _fit_nbinom_mle(
-        self,
-        depths: ArrayLike
-    ) -> Tuple[float, float]:
-        """Fit Negative Binomial(r, p) parameters by maximum likelihood.
+    def negative_log_likelihood(params: np.ndarray) -> float:
+        r, p = np.exp(params[0]), expit(params[1])
+        log_likelihood = np.sum(counts * log_pmf(values, r, p))
+        if truncated:
+            # Each depth's probability is divided by the probability of a depth from lower to
+            # upper
+            log_likelihood -= counts.sum() * logsumexp(log_pmf(support, r, p))
+        return -log_likelihood
 
-        Uses a reparametrisation (log r, logit p) so that L-BFGS-B optimises
-        over an unconstrained space, guaranteeing r > 0 and 0 < p < 1
-        regardless of the data variance.
-        """
-        depths = np.asarray(depths, dtype=float)
+    # Method of moments: mean = r (1 - p) / p and variance = mean / p. The NB needs a variance
+    # larger than the mean, so the variance is kept at least 1% above it
+    mean = np.average(values, weights=counts)
+    variance = max(np.average((values - mean) ** 2, weights=counts), mean * 1.01)
+    p_start = mean / variance
+    r_start = mean * p_start / (1 - p_start)
 
-        def neg_log_likelihood(params: np.ndarray) -> float:
-            r = np.exp(params[0])
-            p = 1.0 / (1.0 + np.exp(-params[1]))
-            ll = (
-                gammaln(depths + r) - gammaln(r)
-                + r * np.log(p) + depths * np.log1p(-p)
-            ).sum()
-            return -ll
+    result = minimize(
+        negative_log_likelihood,
+        x0=[np.log(r_start), np.log(p_start / (1 - p_start))],
+        method="L-BFGS-B",
+    )
+    if not result.success:
+        warnings.warn(f"The negative binomial fit did not converge: {result.message}")
 
-        # Initialise from MoM, clamped to a valid range
-        mean = float(np.mean(depths))
-        var  = float(np.var(depths))
-        r0   = max(mean ** 2 / max(var - mean, mean * 0.01), 1e-3)
-        p0   = np.clip(mean / max(var, mean + 1e-6), 1e-6, 1.0 - 1e-6)
+    return NegativeBinomialFit(r=float(np.exp(result.x[0])), p=float(expit(result.x[1])),
+                               converged=bool(result.success), message=str(result.message))
 
-        result = minimize(
-            neg_log_likelihood,
-            x0 = [np.log(r0), np.log(p0 / (1.0 - p0))],
-            method = "L-BFGS-B"
-        )
 
-        if not result.success:
-            logging.warning(
-                f"NB MLE optimisation did not fully converge: {result.message}. "
-                "Using best iterate found."
-            )
+@dataclass
+class CoverageFit:
+    """
+    The target's depth of coverage, fitted by :func:`fit_coverage`.
 
-        r = float(np.exp(result.x[0]))
-        p = float(1.0 / (1.0 + np.exp(-result.x[1])))
-        return r, p
+    Attributes
+    ----------
+    r, p : float
+        Parameters of the negative binomial (``scipy.stats.nbinom``'s n and p).
+    n_sites : int
+        Gap positions drawn.
+    median : float
+        Median filtered depth of the positions drawn.
+    lower_depth, upper_depth : int
+        Bounds of the central depths used in the fit (both included).
+    n_central : int
+        Positions with a central depth.
+    converged : bool
+        Whether the NB fit converged.
+    message : str
+        The optimizer's message.
+    depths : numpy.ndarray
+        Filtered depth of every position drawn (int).
+    sites : pandas.DataFrame
+        The positions drawn (columns ``contig``, ``position``).
+    seconds : float
+        Time taken.
+    """
 
-    def downsample_vcf_depths(
-        self,
-        vcf: File,
-        query: str,
-        gaps: pd.DataFrame,
-        n_lines: int = 100000,
-    ) -> pd.DataFrame:
-        
-        gaps = gaps.reset_index()
+    r: float
+    p: float
+    n_sites: int
+    median: float
+    lower_depth: int
+    upper_depth: int
+    n_central: int
+    converged: bool
+    message: str
+    depths: np.ndarray = field(repr=False)
+    sites: pd.DataFrame = field(repr=False)
+    seconds: float = 0.0
 
-        if not len(gaps):
-            raise ValueError(
-                f"Found no gaps. Cannot estimate the query depth of coverage."
-            )
-        
-        # Create a string for the bcftools view region option
-        region = ",".join(
-            [ 
-                query + ":" + str(x.start) + "-" + str(
-                    x.end
-                    if x.end != -1
-                    else ""
-                )
-                for _, x in gaps.iterrows()
-            ]
-        )
+    @property
+    def distribution(self):
+        """The fitted NB, as a frozen ``scipy.stats.nbinom`` distribution."""
+        return sps.nbinom(n=self.r, p=self.p)
 
-        # Pick n_lines at random from the VCF file
-        view_cmd = ["bcftools", "view", "-H", str(vcf), "-r", region]
-        shuf_cmd = ["shuf", "-n", str(n_lines)]
-        shuf_cmd = [
-            "python",
-            "-c",
-            f"\'import random, sys; file=sys.stdin.readlines(); random.shuffle(file); print(*file[:{n_lines}], sep='\n')\'"
-        ]
+    @property
+    def mean(self) -> float:
+        """Mean of the NB, r (1 - p) / p."""
+        return self.r * (1 - self.p) / self.p
 
-        logging.debug(
-            f"Downsampling {str(vcf)} with the command \"{' '.join(view_cmd)} | \
-{' '.join(shuf_cmd)}\"..."
-        )
+    @property
+    def variance(self) -> float:
+        """Variance of the NB, r (1 - p) / p²."""
+        return self.r * (1 - self.p) / self.p ** 2
 
-        view = subprocess.Popen(
-            view_cmd,
-            stdout = subprocess.PIPE,
-            stderr = subprocess.PIPE,
-            text = True
-        )
+    def quantile(self, q: float) -> float:
+        """Quantile q of the NB."""
+        return float(self.distribution.ppf(q))
 
-        view_out, view_errors = view.communicate()
 
-        if view_errors:
-            raise RuntimeError(
-                f"Reading {str(vcf)} failed. Command: {' '.join(view_cmd)}. Reason: {view_errors}."
-            )
-        
-        lines = view_out.splitlines()
-        random.shuffle(lines)
+def gap_positions(gaps: pd.DataFrame, contigs: Dict[str, int]) -> pd.DataFrame:
+    """
+    Every position of the gaps, each once.
 
-        lines = lines[:n_lines]
+    Parameters
+    ----------
+    gaps : pandas.DataFrame
+        Gaps, with columns ``contig``, ``start`` and ``end`` (1-based, both included). Ends
+        beyond the contig are clipped to its length.
+    contigs : dict of str to int
+        Target contig names and lengths, in order.
 
-        """
-        shuf = subprocess.check_output(
-            shuf_cmd,
-            stdin = view.stdout
-        )
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``contig`` and ``position``, sorted by contig (in the order of ``contigs``)
+        and position. Contigs without gaps have no rows.
+    """
+    frames = []
+    for contig, length in contigs.items():
+        contig_gaps = gaps[gaps["contig"] == contig]
+        if contig_gaps.empty:
+            continue
+        positions = np.unique(np.concatenate([
+            np.arange(int(start), min(int(end), length) + 1)
+            for start, end in zip(contig_gaps["start"], contig_gaps["end"])
+        ]))
+        positions = positions[positions >= 1]
+        frames.append(pd.DataFrame({"contig": contig, "position": positions}))
+    if not frames:
+        return pd.DataFrame({"contig": pd.Series(dtype=str),
+                             "position": pd.Series(dtype=np.int64)})
+    return pd.concat(frames, ignore_index=True)
 
-        # Read output as a DataFrame
-        return pd.read_table(
-            io.StringIO(
-                shuf.decode("utf-8")
-            ), 
-            comment="#", 
-            sep="\t", 
-            header=None
-        )
 
-        """
-        # Read output as a DataFrame
-        return pd.read_table(
-            io.StringIO("\n".join(lines)), 
-            comment="#", 
-            sep="\t", 
-            header=None
-        )
+def draw_gap_sites(
+    gaps: pd.DataFrame,
+    contigs: Dict[str, int],
+    n_sites: int,
+    random_state: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Draw gap positions uniformly at random, without replacement.
+
+    Every gap position of every contig is equally likely. With a single contig, this draws the
+    same positions as the prototype script with the same seed:
+    ``np.random.default_rng(seed).choice(positions, size, replace=False)``, sorted.
+
+    Parameters
+    ----------
+    gaps : pandas.DataFrame
+        Gaps (see :func:`gap_positions`).
+    contigs : dict of str to int
+        Target contig names and lengths, in order.
+    n_sites : int
+        Number of positions to draw. Every gap position is taken if there are fewer.
+    random_state : int, optional
+        Seed of the draw.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``contig`` and ``position``, sorted by contig and position.
+    """
+    positions = gap_positions(gaps, contigs)
+    rng = np.random.default_rng(random_state)
+    # Choosing indices draws the same elements as choosing from the positions themselves
+    drawn = rng.choice(len(positions), size=min(n_sites, len(positions)), replace=False)
+    # The positions are sorted by contig and position, so sorting the indices sorts the draw
+    return positions.iloc[np.sort(drawn)].reset_index(drop=True)
+
+
+def fit_coverage(
+    bam_path: File,
+    gaps: pd.DataFrame,
+    contigs: Dict[str, int],
+    filters: ReadFilters,
+    n_sites: int = 10_000,
+    lower: float = 0.5,
+    upper: float = 1.5,
+    random_state: Optional[int] = None,
+    threads: int = 1,
+) -> CoverageFit:
+    """
+    Fit the negative binomial (NB) distribution of the target's depth of coverage, robustly,
+    from the depths at the gaps.
+
+    Background strains without a reference can map to the gaps too, which inflates the depth
+    of whole gaps or of positions within them. Fitting every gap depth gave r ≈ 1–2 in 100x
+    benchmark samples, which is useless, so the fit only uses the central depths:
+
+    1. Positions: ``n_sites`` positions drawn at random from all gap positions (see
+       :func:`draw_gap_sites`).
+    2. Depths: the filtered depth at each position (the reads the estimator would use, see
+       :func:`cleansweep.reads.filtered_base_counts`). Positions without reads have depth 0.
+    3. Central depths: from ceil(lower × m) to floor(upper × m), where m is the median depth
+       of the positions drawn. The median is the target's typical depth as long as fewer than
+       half of the positions have an inflated (or deflated) depth.
+    4. Fit: a truncated NB, fitted to the central depths (see :func:`fit_negative_binomial`),
+       so leaving out the tails does not make it narrower than the target's distribution.
+
+    One NB is fitted over all target contigs.
+
+    Parameters
+    ----------
+    bam_path : str or Path
+        Indexed BAM file.
+    gaps : pandas.DataFrame
+        Gaps, with columns ``contig``, ``start`` and ``end`` (1-based, both included).
+    contigs : dict of str to int
+        Target contig names and lengths, in order.
+    filters : ReadFilters
+        The read rules.
+    n_sites : int
+        Gap positions drawn. Defaults to 10,000.
+    lower : float
+        Lower bound of the central depths, as a multiple of the median. Defaults to 0.5.
+    upper : float
+        Upper bound of the central depths, as a multiple of the median. Defaults to 1.5.
+    random_state : int, optional
+        Seed of the random draw of positions.
+    threads : int
+        Worker processes counting the depths. Defaults to 1.
+
+    Returns
+    -------
+    CoverageFit
+        The NB and the details of the fit.
+
+    Raises
+    ------
+    ValueError
+        If ``lower`` and ``upper`` are not 0 ≤ lower < upper, if there are no gaps, or if the
+        median depth at the gaps is 0.
+    """
+    if not 0 <= lower < upper:
+        raise ValueError(f"lower and upper must satisfy 0 <= lower < upper, got {lower} and "
+                         f"{upper}.")
+
+    t_start = time()
+
+    # 1. Positions drawn from the gaps
+    sites = draw_gap_sites(gaps, contigs, n_sites, random_state)
+    if sites.empty:
+        raise ValueError(
+            "The target has no gaps (regions that no background reference aligns to), so its "
+            "depth of coverage cannot be fitted. The backgrounds cover the whole target; "
+            "check the background references, or lower --min-identity / raise --min-length "
+            "in cleansweep prepare.")
+
+    # 2. The filtered depth at each position
+    depths = filtered_base_counts(bam_path, sites, filters, threads=threads) \
+        .sum(axis=1).to_numpy()
+
+    # 3. The central depths
+    median = float(np.median(depths))
+    if median <= 0:
+        raise ValueError(
+            "The median depth at the gaps (regions of the target that no background reference "
+            "aligns to) is 0, so the target's depth of coverage cannot be fitted. Is the target "
+            "strain in this sample, and were its reads aligned to the reference of cleansweep "
+            "prepare?")
+    lower_depth = int(np.ceil(lower * median))
+    upper_depth = int(np.floor(upper * median))
+    central_depths = depths[(depths >= lower_depth) & (depths <= upper_depth)]
+
+    # 4. The truncated NB fit
+    fit = fit_negative_binomial(central_depths, lower=lower_depth, upper=upper_depth)
+
+    return CoverageFit(
+        r=fit.r, p=fit.p, n_sites=len(sites), median=median, lower_depth=lower_depth,
+        upper_depth=upper_depth, n_central=len(central_depths), converged=fit.converged,
+        message=fit.message, depths=depths.astype(np.int64), sites=sites,
+        seconds=time() - t_start,
+    )

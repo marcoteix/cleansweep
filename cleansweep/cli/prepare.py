@@ -1,18 +1,21 @@
 import argparse
-import logging
 from pathlib import Path
 from typing import List, Union
 from cleansweep.cli.commands import Subcommand
 from cleansweep.nucmer import NucmerAlignment
 from cleansweep.typing import File, Directory
 from cleansweep.io import StrainGSTParser
+from cleansweep.logs import log_to_file
 
 class PrepareCmd(Subcommand):
-    """Prepares a reference for alignment by masking regions in background strains that align
-    to the strain of interest.
+    """Prepares a reference for alignment, and finds the marker SNPs and the gaps.
 
-    Uses nucmer alignment delta files as input and outputs a set of concatenated masked reference
-    sequences.
+    Aligns each background strain's FASTA to the target strain's with nucmer. The regions of
+    each background contig that align to the target are cut out, and the target and the
+    masked background contigs are written to cleansweep.reference.fa (the reference to align
+    the reads to). The differences between the target and the backgrounds (markers) and the
+    regions of the target that no background aligns to (gaps) are written to
+    cleansweep.prepare.swp, for cleansweep filter.
     """
 
     def add_arguments(self, parser: argparse.ArgumentParser):
@@ -60,16 +63,15 @@ Default is %(default)d.", default=150)
     ):
                 
         outdir = Path(output)
-        outdir.mkdir(parents=False, exist_ok=True)
+        outdir.mkdir(parents=True, exist_ok=True)
 
-        # Set up logging
-        logging.basicConfig(
-            filename = outdir.joinpath("cleansweep.prepare.log"),
-            filemode = "w",
-            encoding = "utf-8",
-            level = (4-verbosity) * 10
-        )
-        
+        with log_to_file(outdir.joinpath("cleansweep.prepare.log"), verbosity):
+            self._prepare(reference, background, output, file, database, tmp, keep_tmp,
+                          min_identity, min_length)
+
+    def _prepare(self, reference, background, output, file, database, tmp, keep_tmp,
+                 min_identity, min_length):
+
         # Check if a file was provided
         if not file is None:
 

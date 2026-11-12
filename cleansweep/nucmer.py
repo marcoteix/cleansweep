@@ -1,478 +1,486 @@
+"""
+``cleansweep prepare``: build the alignment reference and find the markers and gaps.
+
+The plate sweep's reads are aligned to one reference that holds the target strain's genome and
+the background strains' genomes, with the parts of the background genomes that align to the
+target cut out. Reads from regions that the target shares with a background strain therefore
+map to the target's contigs, and reads from regions specific to a background strain map to that
+background's contigs.
+
+For each background FASTA, :class:`NucmerAlignment` aligns it to the target with nucmer, and:
+
+- cuts the regions of each background contig that align to the target (identity at least
+  ``min_identity`` and length at least ``min_length``) out of that contig, and appends what is
+  left to the alignment reference (``cleansweep.reference.fa``);
+- records the markers (``show-snps``): the positions where the target reference and the
+  background reference differ, within any alignment.
+
+The gaps are the regions of the target that no background aligns to (with the same identity
+and length thresholds). Only target reads should map there, so they give the target's depth of
+coverage.
+
+The results are written to ``cleansweep.prepare.swp`` (version 2, see
+:mod:`cleansweep.prepare_data`).
+"""
+
 from copy import deepcopy
 from dataclasses import dataclass
-import io
-from pathlib import Path 
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Tuple, Union, Iterable
-from cleansweep.typing import File, Directory
+import gzip
+import logging
+from pathlib import Path
+import shutil
+import subprocess
+from typing import List, Optional, Sequence, Tuple, Union
+
 from Bio import SeqIO
 from Bio.Seq import Seq
-import subprocess
-import shutil
-import joblib
-import gzip
-from functools import partial
+import pandas as pd
 
+from cleansweep.prepare_data import (
+    BACKGROUND_COLUMNS, NUCMER_SNPS_HEADER, PrepareData, empty_markers, normalize_markers,
+    save_prepare,
+)
+from cleansweep.typing import Directory, File
+
+#: Columns of nucmer ``show-coords -l -q -T``.
 NUCMER_COORDS_HEADER = [
-    "ref_start",
-    "ref_end",
-    "query_start",
-    "query_end",
-    "ref_aln_len",
-    "query_aln_len",
-    "pct_identity",
-    "ref_len",
-    "query_len",
-    "ref",
-    "query"
+    "ref_start", "ref_end", "query_start", "query_end", "ref_aln_len", "query_aln_len",
+    "pct_identity", "ref_len", "query_len", "ref", "query",
 ]
 
-NUCMER_SNPS_HEADER = [
-    "pos",
-    "ref",
-    "alt",
-    "query_pos",
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-    "ref_id",
-    "query_id"
-]
+#: File extensions removed from a background FASTA's name to name its strain.
+FASTA_EXTENSIONS = (".fa", ".fasta", ".fna", ".ffn", ".fas", ".fsa")
+
+Interval = Tuple[int, int]
+
 
 @dataclass
 class NucmerAlignment:
+    """
+    Build the alignment reference, and find the markers and gaps, with nucmer.
 
-    min_identity: float = .80
+    Parameters
+    ----------
+    min_identity : float
+        Background regions that align to the target with at least this identity (a fraction,
+        0 to 1) are cut out of the background contigs, and are not gaps. Defaults to 0.95.
+    min_length : int
+        ... and with an alignment of at least this length (bp, the longer of the two aligned
+        lengths). Defaults to 150; the insert size is a good value.
+    """
+
+    min_identity: float = 0.95
     min_length: int = 150
 
     def prepare(
         self,
         reference: File,
-        queries: List[File],
+        queries: Optional[List[File]],
         output: Directory,
         tmp_dir: Union[None, Directory] = None,
-        keep_tmp: bool = True
-    ):
-        
+        keep_tmp: bool = True,
+    ) -> PrepareData:
+        """
+        Write ``cleansweep.reference.fa`` and ``cleansweep.prepare.swp`` to ``output``.
+
+        Parameters
+        ----------
+        reference : str or Path
+            FASTA of the target strain (may be gzipped).
+        queries : list of str or Path, or None
+            FASTAs of the background strains (may be gzipped), one per strain. None or an
+            empty list prepares the target alone: no markers, and the whole target is a gap.
+        output : str or Path
+            Output directory (created if needed).
+        tmp_dir : str or Path, optional
+            Directory for nucmer's files and unzipped inputs. Defaults to ``output/tmp``.
+        keep_tmp : bool
+            Keep the temporary directory. Defaults to True.
+
+        Returns
+        -------
+        PrepareData
+            What was written to ``cleansweep.prepare.swp``.
+
+        Raises
+        ------
+        ValueError
+            If two sequences of the alignment reference would share a name, or the target
+            FASTA is empty.
+        RuntimeError
+            If a nucmer command fails.
+        """
         outdir = Path(output)
-        outdir.mkdir(
-            exist_ok = True
-        )
-        
-        if tmp_dir is None: 
-            tmp_dir = outdir.joinpath("tmp")
-        
-        tmp_dir = Path(tmp_dir)
-        tmp_dir.mkdir(
-            exist_ok = True
-        )
+        outdir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = outdir.joinpath("tmp") if tmp_dir is None else Path(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        # Write reference FASTA to output
-        output_fasta = outdir.joinpath(
-            "cleansweep.reference.fa"
-        )
+        queries = list(queries) if queries else []
+        strains = background_strain_names(queries)
 
-        # Unzip input files if needed
-        reference, queries = self.__unzip_fastas(
-            reference,
-            queries,
-            tmp_dir
-        )
+        # nucmer needs uncompressed FASTAs
+        reference, unzipped_queries = self._unzip_fastas(reference, queries, tmp_dir)
 
-        with self.open_fasta(reference) as input_file, self.open_fasta(output_fasta, "w") as output_file:
+        # 1. The target's contigs start the alignment reference
+        output_fasta = outdir.joinpath("cleansweep.reference.fa")
+        with self.open_fasta(reference) as handle:
+            target_records = list(SeqIO.parse(handle, "fasta"))
+        if not target_records:
+            raise ValueError(f"The target FASTA {reference} has no sequences.")
+        contigs = {record.id: len(record.seq) for record in target_records}
+        if len(contigs) != len(target_records):
+            raise ValueError(f"The target FASTA {reference} has several sequences with the "
+                             "same name.")
+        with open(output_fasta, "w") as handle:
+            SeqIO.write(target_records, handle, "fasta")
+        reference_names = set(contigs)
 
-            reference_fasta = SeqIO.parse(input_file, "fasta")
-            
-            # Write to output file
-            SeqIO.write(
-                reference_fasta,
-                output_file,
-                "fasta"
-            )
+        # 2. Each background: align, find the markers, and append its masked contigs
+        markers, background_rows = [], []
+        aligned_on_target = {contig: [] for contig in contigs}
+        for n, (query, original, strain) in enumerate(zip(unzipped_queries, queries, strains)):
+            logging.info(f"Aligning background {original} (strain {strain}) to the target...")
+            delta_file = tmp_dir.joinpath(f"nucmer.{n}.delta")
+            coords_file = tmp_dir.joinpath(f"nucmer.{n}.coords")
+            self.nucmer(reference, query, delta_file)
+            self.get_coords(delta_file, coords_file)
+            coords = self.read_coords(coords_file)
+            passing = self.passing_alignments(coords)
 
-        # Extract contig IDs
-        with self.open_fasta(reference) as input_file:
+            snps = self.get_snps(delta_file)
+            logging.info(f"Found {len(snps)} markers between the target and {strain}.")
+            markers.append(pd.DataFrame({
+                "contig": snps["ref_id"].astype(str),
+                "position": snps["pos"],
+                "ref": snps["ref"].astype(str),
+                "alt": snps["alt"].astype(str),
+                "background_contig": snps["query_id"].astype(str),
+                "background_strain": strain,
+                "background_position": snps["query_pos"],
+            }))
 
-            reference_fasta = SeqIO.parse(input_file, "fasta")
-            
-            self.chrom = [
-                x.name
-                for x in reference_fasta
-            ]
+            # Regions of the target that this background aligns to (for the gaps)
+            for contig, rows in passing.groupby("ref"):
+                if contig in aligned_on_target:
+                    aligned_on_target[contig].extend(zip(
+                        rows[["ref_start", "ref_end"]].min(axis=1),
+                        rows[["ref_start", "ref_end"]].max(axis=1)))
 
-        if (
-            not queries is None and \
-            len(queries)
-        ):
+            # Each background contig loses only the regions that it aligns with
+            with self.open_fasta(query) as handle, open(output_fasta, "a") as out:
+                for record in SeqIO.parse(handle, "fasta"):
+                    if record.id in reference_names:
+                        raise ValueError(
+                            f"Sequence name {record.id} (in {original}) is also used by the "
+                            "target or another background. Every sequence of the alignment "
+                            "reference needs a unique name.")
+                    reference_names.add(record.id)
+                    background_rows.append((strain, str(original), record.id, len(record.seq)))
 
-            # Align queries to the reference with nucmer
-            file_map = self.align(
-                reference = reference,
-                queries = queries,
-                outdir = outdir,
-                tmp_dir = tmp_dir
-            )
+                    rows = passing[passing["query"].astype(str) == record.id]
+                    aligned = merge_intervals(list(zip(
+                        rows[["query_start", "query_end"]].min(axis=1),
+                        rows[["query_start", "query_end"]].max(axis=1))))
+                    masked = mask_sequence(str(record.seq), aligned)
+                    logging.debug(f"{record.id}: {len(record.seq) - len(masked)} of "
+                                  f"{len(record.seq)} bp align to the target and are masked.")
+                    if not masked:
+                        # An empty sequence would break the aligner's index
+                        logging.info(f"{record.id} aligns to the target over its whole length "
+                                     "and is left out of the alignment reference.")
+                        continue
+                    masked_record = deepcopy(record)
+                    masked_record.seq = Seq(masked)
+                    SeqIO.write(masked_record, out, "fasta")
 
-            # For each query file, mask and write to output
-            for record, files in file_map.items():
+        # 3. Gaps: the regions of each target contig that no background aligns to
+        gaps = pd.DataFrame(
+            [(contig, start, end)
+             for contig, length in contigs.items()
+             for start, end in complement_intervals(
+                 merge_intervals(aligned_on_target[contig]), length)],
+            columns=["contig", "start", "end"])
 
-                coords = self.read_coords(files["coords"])
-                with self.open_fasta(output_fasta, "a") as output_file:
-                    self.mask(coords, files["fasta"], record, output_file)
+        markers = normalize_markers(pd.concat(markers, ignore_index=True)) \
+            if markers else empty_markers()
+        backgrounds = pd.DataFrame(background_rows, columns=BACKGROUND_COLUMNS)
+        parameters = {"min_identity": self.min_identity, "min_length": self.min_length}
 
-            # Get a list of unaligned regions in the reference
-            self.gaps = self.get_gaps(
-                [x["coords"] for x in file_map.values()]
-            )
-
-        else:
-
-            # There is nothing to align nor more FASTAs to write to the reference
-            # self.snps should be an empty DataFrame
-            # self.gaps should span the full reference
-
-            # Get the start and end positions for each contig in the reference
-            with self.open_fasta(reference) as input_file:
-                self.gaps = [
-                    [1, len(x)]
-                    for x in SeqIO.parse(input_file, "fasta")
-                ]
-
-            self.snps = pd.DataFrame(
-                [],
-                columns = NUCMER_SNPS_HEADER
-            )
-            
-        self.gaps = pd.DataFrame(
-            self.gaps,
-            columns = [
-                "start",
-                "end"
-            ]
-        ).set_index("start")
-
-        # Write gaps, snps, and contig names to output
-        joblib.dump(
-            {
-                "snps": deepcopy(self.snps),
-                "gaps": deepcopy(self.gaps),
-                "chrom": deepcopy(self.chrom)
-            },
-            outdir.joinpath(
-                "cleansweep.prepare.swp"
-            ),
-            compress = 3
-        )
+        save_prepare(outdir.joinpath("cleansweep.prepare.swp"), contigs, markers, gaps,
+                     backgrounds, parameters)
 
         if not keep_tmp:
             shutil.rmtree(tmp_dir)
 
-    def align(
+        return PrepareData(contigs=contigs, markers=markers, gaps=gaps, backgrounds=backgrounds,
+                           has_backgrounds=len(queries) > 0, parameters=parameters,
+                           path=str(outdir.joinpath("cleansweep.prepare.swp")))
+
+    def passing_alignments(self, coords: pd.DataFrame) -> pd.DataFrame:
+        """
+        The alignments used for masking and for the gaps.
+
+        Parameters
+        ----------
+        coords : pandas.DataFrame
+            Output of :meth:`read_coords`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            The rows with an identity of at least ``min_identity`` and an alignment length
+            (the longer of the target and background lengths) of at least ``min_length``.
+        """
+        is_identical = coords["pct_identity"] >= self.min_identity * 100
+        is_long = coords[["ref_aln_len", "query_aln_len"]].max(axis=1) >= self.min_length
+        return coords[is_identical & is_long]
+
+    def nucmer(self, reference: File, query: File, output: File) -> None:
+        """
+        Align a background FASTA (query) to the target (reference) with nucmer.
+
+        Parameters
+        ----------
+        reference : str or Path
+            Target FASTA (uncompressed).
+        query : str or Path
+            Background FASTA (uncompressed).
+        output : str or Path
+            Path of the .delta file to write.
+
+        Raises
+        ------
+        RuntimeError
+            If nucmer fails.
+        """
+        command = ["nucmer", str(reference), str(query), "-p",
+                   str(output).removesuffix(".delta")]
+        _run(command)
+
+    def get_coords(self, delta: File, output: File) -> None:
+        """
+        Write the alignment coordinates of a .delta file (``show-coords -l -q -T``).
+
+        Parameters
+        ----------
+        delta : str or Path
+            nucmer .delta file.
+        output : str or Path
+            Output coords file.
+        """
+        result = _run(["show-coords", "-l", "-q", "-T", str(delta)])
+        Path(output).write_text(result.stdout)
+
+    def read_coords(self, file: File) -> pd.DataFrame:
+        """
+        Read a coords file written by :meth:`get_coords`.
+
+        Parameters
+        ----------
+        file : str or Path
+            Coords file.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per alignment, with columns :data:`NUCMER_COORDS_HEADER` (1-based
+            coordinates; a background start larger than its end means the reverse strand).
+        """
+        return _read_nucmer_table(Path(file).read_text(), NUCMER_COORDS_HEADER, "[S1]")
+
+    def get_snps(self, delta: File) -> pd.DataFrame:
+        """
+        Markers between the target and a background (``show-snps -T -r``).
+
+        Parameters
+        ----------
+        delta : str or Path
+            nucmer .delta file.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per marker, sorted by target position, with columns
+            :data:`~cleansweep.prepare_data.NUCMER_SNPS_HEADER`: ``pos`` (1-based target
+            position), ``ref`` and ``alt`` (target and background bases, "." for indels),
+            ``query_pos``, ``ref_id`` (target contig) and ``query_id`` (background contig).
+        """
+        result = _run(["show-snps", "-T", "-r", str(delta)])
+        return _read_nucmer_table(result.stdout, NUCMER_SNPS_HEADER, "[P1]")
+
+    def open_fasta(self, file: File, mode: str = "r"):
+        """
+        Open a FASTA file for reading or writing as text, with gzip if it ends in ".gz".
+
+        Parameters
+        ----------
+        file : str or Path
+            FASTA path.
+        mode : str
+            "r", "w" or "a". Defaults to "r".
+
+        Returns
+        -------
+        file object
+        """
+        if str(file).endswith(".gz"):
+            return gzip.open(file, mode=mode + "t")
+        return open(file, mode=mode)
+
+    def _unzip_fastas(
         self,
         reference: File,
         queries: List[File],
-        outdir: Directory,
-        tmp_dir: Directory
-    ) -> Dict[str, Dict[str, str]]:
-                
-        outdir = Path(outdir)
-        outdir.mkdir(exist_ok=True)
-        tmp_dir = Path(tmp_dir)
-        tmp_dir.mkdir(exist_ok=True)
-
-        self.__coords = {}
-        # Holds SNPs between references
-        self.snps = []
-
-        for n, q in enumerate(queries):
-
-            delta_file = str(tmp_dir.joinpath(f"nucmer.{n}.delta"))
-            coords_file = str(tmp_dir.joinpath(f"nucmer.{n}.coords"))
-
-            # Align with nucmer
-            self.nucmer(reference, q, delta_file)
-            # Convert .delta file to .coords
-            self.get_coords(delta_file, coords_file)
-            # Get SNPs
-            self.snps.append(
-                self.get_snps(delta_file)
-            )
-
-            # Extract query ID and add to the map to coords files
-            for record in SeqIO.parse(q, "fasta"):
-                self.__coords[record.id] = {
-                    "delta": delta_file,
-                    "coords": coords_file,
-                    "fasta": q
-                }
-
-        self.snps = pd.concat(self.snps) \
-            .reset_index()
-        
-        return self.__coords
-
-    def nucmer(self, reference: File, query: File, output: File):
-
-        command = [
-            "nucmer",
-            reference,
-            query,
-            "-p",
-            output.removesuffix(".delta")
-        ]
-
-        rc = subprocess.run(command)
-
-        if not rc.returncode == 0:
-            raise RuntimeError(f"Command \"{' '.join(command)}\" failed with return code {rc.returncode}:\n{rc.stderr}")
-
-    def get_coords(
-        self, 
-        delta: File, 
-        output: File
-    ):
-
-        command = [
-            "show-coords",
-            "-l",
-            "-q",
-            "-T",
-            delta
-        ]
-
-        with open(output, "w") as file:
-            rc = subprocess.run(command, stdout=file)
-
-        if not rc.returncode == 0:
-            raise RuntimeError(f"Command \"{' '.join(command)}\" failed with return code {rc.returncode}:\n{rc.stderr}")
-
-    def read_coords(self, file: File) -> pd.DataFrame:
-
-        self.coords = pd.read_csv(
-            file,
-            sep = "\t",
-            skiprows = 4,
-            names = NUCMER_COORDS_HEADER
-        )
-
-        # Extract the name of the query sequence
-        self.query = self.coords["query"]
-
-        return self.coords
-
-    def get_mask_limits(
-        self, 
-        coords: pd.DataFrame,
-        invert: bool = False
-    ) -> List[Tuple[int, int]]:
-        """
-        Marks regions in the query which align to the reference, or vice-versa (if invert is `True`).
-        """
-        # Exclude regions with < min_identity
-        pass_coords = coords[
-           coords.pct_identity.ge( 
-                self.min_identity * 100
-            )
-        ]
-
-        if invert:
-            subject = "ref"
-        else:
-            subject = "query"
-
-        # Exclude regions with < min_length
-        pass_coords = pass_coords[
-            pass_coords[["ref_aln_len", "query_aln_len"]] \
-                .max(axis=1).ge(self.min_length)
-        ]
-
-        # Place alignments in the same orientation
-        pass_coords = pass_coords.assign(
-            **{
-                f"f_{subject}_start": pass_coords[
-                        [f"{subject}_start", f"{subject}_end"]
-                    ].min(axis=1),
-                f"f_{subject}_end": pass_coords[
-                        [f"{subject}_start", f"{subject}_end"]
-                    ].max(axis=1)
-            }
-        )
-
-        # Sort alignment starts
-        starts = pass_coords[f"f_{subject}_start"].sort_values().values
-        # Sort alignment ends
-        ends = pass_coords[f"f_{subject}_end"].sort_values().values
-
-        # Iterate over start and ends. Track how many alignments are open
-        # (open at a start; close after an end). Mask bp where this counter
-        # is > 0
-        counter, start_n, end_n = 0, 0, 0
-        mask_starts, mask_ends = [], []
-
-        while start_n < len(starts) and end_n < len(ends):
-
-            if starts[start_n] < ends[end_n]: 
-                if counter == 0: mask_starts.append(starts[start_n])
-                counter += 1
-                start_n += 1
-            else:
-                counter -= 1
-                if counter == 0: mask_ends.append(ends[end_n])
-                end_n += 1
-
-            if counter < 0:
-                raise RuntimeError(f"Something went wrong! Counter is {counter} (< 0). \
-start_n: {start_n}, end_n: {end_n}, start: {starts[start_n]}, end: {ends[end_n]}.")
-
-        return [(a, b) for a,b in zip([1]+mask_ends, mask_starts+[-1])]
-            
-    def mask(
-        self, 
-        coords: pd.DataFrame, 
-        fasta: File, 
-        query_id: str, 
-        output: File
-    ):
-
-        self.masks = self.get_mask_limits(coords=coords)
-
-        found_record = False
-        
-        for record in SeqIO.parse(fasta, "fasta"):
-
-            if record.id == query_id:
-                masked_record = record 
-
-                masked_record.seq = Seq(self.mask_string(str(record.seq), self.masks))
-                SeqIO.write(masked_record, output, "fasta")
-                found_record = True
-                break
-
-        if not found_record:
-            raise RuntimeError(f"Found no record in the FASTA file {str(fasta)} with ID {query_id}.")
-
-    def mask_string(self, s: str, masks: List[Tuple[int, int]]) -> str:
-
-        masked_s = []
-        for start, end in masks:
-            masked_s.append(
-                s[start:end] if end > -1 else s[start:]
-            )
-        
-        return "".join(masked_s)
-    
-    def get_snps(
-        self,
-        delta: File
-    ):
-        
-        cmd = [
-            "show-snps",
-            "-T",
-            "-r",
-            str(delta)
-        ]
-
-        rc = subprocess.run(
-            cmd,
-            capture_output = True,
-            text = True
-        )
-
-        if rc.returncode:
-            raise RuntimeError(
-                f"Command \"{' '.join(cmd)}\" failed with return code {rc.returncode}:\n{rc.stderr}"
-            )
-        
-        return pd.read_table(
-            io.StringIO(
-                rc.stdout
-            ),
-            skiprows = 4,
-            names = NUCMER_SNPS_HEADER
-        )
-
-    def get_gaps(
-        self,
-        coords: List[File]
-    ) -> List[Tuple[int, int]]:
-        
-        # Concatenate the coords files from all queries
-        coord = pd.concat(
-            [
-                self.read_coords(file)
-                for file in coords
-            ]
-        )
-
-        return self.get_mask_limits(
-            coords = coord,
-            invert = True
-        )
-    
-    def open_fasta(
-        self,
-        file: File,
-        mode: str = "r"
-    ):
-        
-        if str(file).endswith(".gz"):
-
-            return gzip.open(file, mode = mode+"t")
-        
-        else:
-
-            return open(file, mode = mode)
-        
-    def __unzip_fastas(
-        self,
-        reference: File,
-        queries: Union[None, List[File]],
-        tmp_dir: Directory
+        tmp_dir: Path,
     ) -> Tuple[File, List[File]]:
-        
         """
-        Unzips input files that are compressed with gzip (.gz) and updates the provided
-        paths to input files.
+        Unzip the gzipped input FASTAs into tmp_dir, because nucmer needs plain FASTA files.
 
-        Nucmer requires unzipped files, so this is crucial for other methods.
+        Returns
+        -------
+        tuple
+            The paths to use for the reference and the queries (unzipped copies for gzipped
+            inputs, the original paths otherwise).
         """
+        def unzip(path: File) -> File:
+            if not str(path).endswith(".gz"):
+                return path
+            unzipped = tmp_dir.joinpath(Path(path).name.removesuffix(".gz"))
+            with self.open_fasta(path) as infile, open(unzipped, "w") as outfile:
+                SeqIO.write(SeqIO.parse(infile, "fasta"), outfile, "fasta")
+            return unzipped
 
-        unzip_reference = deepcopy(reference)
-        unzip_queries = deepcopy(queries)
+        return unzip(reference), [unzip(query) for query in queries]
 
-        # Check if reference is .gz
-        if str(reference).endswith(".gz"):
-            
-            unzip_reference = tmp_dir.joinpath(
-                str(Path(unzip_reference).name).removesuffix(".gz")
-            )
 
-            with self.open_fasta(reference) as infile, self.open_fasta(unzip_reference, "w") as outfile:
+def background_strain_names(fastas: Sequence[File]) -> List[str]:
+    """
+    Name each background strain after its FASTA file.
 
-                fasta = SeqIO.parse(infile, "fasta")
-            
-                # Write to output file, uncompressed
-                SeqIO.write(fasta, outfile, "fasta")
+    The name is the file name without ".gz" and a FASTA extension (see
+    :data:`FASTA_EXTENSIONS`). Files with the same name get a numeric suffix (".2", ".3", ...),
+    in order, so every strain has its own name.
 
-        if not queries is None:
-            for n, query in enumerate(queries):
+    Parameters
+    ----------
+    fastas : sequence of str or Path
+        Background FASTA paths, one per strain.
 
-                if str(query).endswith(".gz"):
+    Returns
+    -------
+    list of str
+        One name per FASTA, in the same order.
+    """
+    names, seen = [], {}
+    for fasta in fastas:
+        name = Path(fasta).name.removesuffix(".gz")
+        for extension in FASTA_EXTENSIONS:
+            if name.lower().endswith(extension):
+                name = name[:-len(extension)]
+                break
+        seen[name] = seen.get(name, 0) + 1
+        names.append(name if seen[name] == 1 else f"{name}.{seen[name]}")
+    return names
 
-                    unzip_queries[n] = tmp_dir.joinpath(
-                        str(Path(query).name).removesuffix(".gz")
-                    )
 
-                    with self.open_fasta(query) as infile, self.open_fasta(unzip_queries[n], "w") as outfile:
+def merge_intervals(intervals: Sequence[Interval]) -> List[Interval]:
+    """
+    Merge intervals of integer positions that overlap or touch.
 
-                        fasta = SeqIO.parse(infile, "fasta")
-                    
-                        # Write to output file, uncompressed
-                        SeqIO.write(fasta, outfile, "fasta")
+    Parameters
+    ----------
+    intervals : sequence of (int, int)
+        Intervals (first, last), both included, in any order.
 
-        return unzip_reference, unzip_queries
+    Returns
+    -------
+    list of (int, int)
+        Disjoint intervals covering the same positions, sorted, with no two touching (the
+        next one starts at least 2 positions after the previous one ends).
+    """
+    merged = []
+    for start, end in sorted((int(start), int(end)) for start, end in intervals):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def complement_intervals(intervals: Sequence[Interval], length: int) -> List[Interval]:
+    """
+    The positions from 1 to length that are outside every interval.
+
+    Parameters
+    ----------
+    intervals : sequence of (int, int)
+        Disjoint, sorted intervals (first, last), 1-based, both included (e.g., the output of
+        :func:`merge_intervals`).
+    length : int
+        Length of the sequence.
+
+    Returns
+    -------
+    list of (int, int)
+        Intervals (first, last), 1-based, both included, sorted. Empty if the intervals cover
+        the whole sequence.
+    """
+    gaps, next_start = [], 1
+    for start, end in intervals:
+        if start > next_start:
+            gaps.append((next_start, min(start - 1, length)))
+        next_start = max(next_start, end + 1)
+    if next_start <= length:
+        gaps.append((next_start, length))
+    return [(start, end) for start, end in gaps if start <= end]
+
+
+def mask_sequence(sequence: str, intervals: Sequence[Interval]) -> str:
+    """
+    Cut intervals out of a sequence, and join what is left.
+
+    Parameters
+    ----------
+    sequence : str
+        The sequence.
+    intervals : sequence of (int, int)
+        Disjoint, sorted intervals (first, last) to cut out, 1-based, both included.
+
+    Returns
+    -------
+    str
+        The bases outside the intervals, in order. Nothing is replaced with Ns.
+    """
+    kept = complement_intervals(intervals, len(sequence))
+    return "".join(sequence[start - 1:end] for start, end in kept)
+
+
+def _run(command: List[str]) -> subprocess.CompletedProcess:
+    """Run a command, raising an error with its messages if it fails."""
+    logging.debug(f"Running \"{' '.join(command)}\"...")
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Command \"{' '.join(command)}\" failed with return code "
+                           f"{result.returncode}:\n{result.stderr}")
+    return result
+
+
+def _read_nucmer_table(text: str, columns: List[str], header_start: str) -> pd.DataFrame:
+    """
+    Read the tab-separated table of a show-coords or show-snps output.
+
+    The table follows a few header lines (the input files, the program name, a blank line and
+    the column names, which start with header_start). An output without alignments or markers
+    has the header lines only, and gives an empty table.
+    """
+    import io
+
+    lines = text.splitlines()
+    header = next((n for n, line in enumerate(lines) if line.startswith(header_start)), None)
+    rows = [line for line in lines[header + 1:] if line.strip()] if header is not None else []
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    # Sequence names and bases are text (a contig named "1" must not become a number)
+    text_columns = {"ref", "alt", "ref_id", "query_id", "query"}
+    return pd.read_csv(io.StringIO("\n".join(rows)), sep="\t", header=None, names=columns,
+                       dtype={column: str for column in columns if column in text_columns})

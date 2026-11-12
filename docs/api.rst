@@ -1,42 +1,122 @@
 API Reference
 =============
 
-collection
-----------
+Prepare and align
+-----------------
 
-.. automodule:: cleansweep.collection
+nucmer
+~~~~~~
+
+.. automodule:: cleansweep.nucmer
    :members:
-   :undoc-members:
-   :show-inheritance:
 
-filter
-------
+prepare_data
+~~~~~~~~~~~~
 
-.. automodule:: cleansweep.filter
+.. automodule:: cleansweep.prepare_data
    :members:
-   :undoc-members:
-   :show-inheritance:
 
 align
------
+~~~~~
 
 .. automodule:: cleansweep.align
    :members:
-   :undoc-members:
-   :show-inheritance:
-
-vcf
----
-
-.. automodule:: cleansweep.vcf
-   :members:
-   :undoc-members:
-   :show-inheritance:
 
 io
---
+~~
 
 .. automodule:: cleansweep.io
    :members:
-   :undoc-members:
-   :show-inheritance:
+
+Filter
+------
+
+filter
+~~~~~~
+
+.. automodule:: cleansweep.filter
+   :members:
+
+mpileup
+~~~~~~~
+
+.. automodule:: cleansweep.mpileup
+   :members:
+
+reads
+~~~~~
+
+.. automodule:: cleansweep.reads
+   :members:
+
+markers
+~~~~~~~
+
+.. automodule:: cleansweep.markers
+   :members:
+
+coverage
+~~~~~~~~
+
+.. automodule:: cleansweep.coverage
+   :members:
+
+estimator
+~~~~~~~~~
+
+.. automodule:: cleansweep.estimator
+   :members:
+
+linkage
+~~~~~~~
+
+.. automodule:: cleansweep.linkage
+   :members:
+
+depth_model
+~~~~~~~~~~~
+
+.. automodule:: cleansweep.depth_model
+   :members:
+
+Outputs
+-------
+
+vcf
+~~~
+
+.. automodule:: cleansweep.vcf
+   :members:
+
+summary
+~~~~~~~
+
+.. automodule:: cleansweep.summary
+   :members:
+
+End to end, inspection and collections
+--------------------------------------
+
+call
+~~~~
+
+.. automodule:: cleansweep.call
+   :members:
+
+inspect
+~~~~~~~
+
+.. automodule:: cleansweep.inspect
+   :members:
+
+plots
+~~~~~
+
+.. automodule:: cleansweep.plots
+   :members:
+
+collection
+~~~~~~~~~~
+
+.. automodule:: cleansweep.collection
+   :members:

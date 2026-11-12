@@ -1,16 +1,21 @@
-#%%
-import shutil
+"""
+``cleansweep collection``: a multiple sequence alignment of the target strain across samples.
+
+Each sample's VCF is turned into the target's sequence (:meth:`Collection.vcf_to_seq`), then
+samples that are unusually distant from every other sample are cleaned or left out.
+"""
+
 import warnings
+from io import StringIO
 import numpy as np
-import pandas as pd 
-from cleansweep.typing import File, Directory
-from typing import List, Tuple, Union
+import pandas as pd
+from cleansweep.typing import File
+from typing import List, Union
 from dataclasses import dataclass
 from pathlib import Path
 import logging
-import subprocess
-from cleansweep.vcf import VCF, _VCF_HEADER, IUPAC_CODES, write_merged_vcf, remove_vcf_header_samples
-from scipy.spatial.distance import pdist, squareform, hamming
+from cleansweep.vcf import VCF, IUPAC_CODES, is_cleansweep2_vcf
+from scipy.spatial.distance import hamming
 from multiprocessing import cpu_count
 from multiprocessing.pool import ThreadPool
 
@@ -142,8 +147,14 @@ class Collection:
         gt_col: str = "sample",
     ):
         """
-        Convert a VCF file to a nucleotide sequence. Handles multi-allelic sites by 
+        Convert a VCF file to a nucleotide sequence. Handles multi-allelic sites by
         using IUPAC codes to represent the bases.
+
+        VCFs of CleanSweep 2 (with the TA INFO field) are read with
+        :meth:`cleansweep2_vcf_to_seq`. Older VCFs are read as below: one sequence over all
+        positions (ignoring CHROM), where GT 1 adds the ALT and GT 0 the REF, several lines at
+        a position are combined into an IUPAC code, and GT "." or a depth below ``min_dp``
+        gives N.
 
         Parameters
         ----------
@@ -153,13 +164,16 @@ class Collection:
             Minimum depth of coverage to consider a genotype call valid. Default is 10.
         gt_col : str, optional
             Name of the genotype column in the VCF. Default is "sample".
-        
+
         Returns
         -------
         str
-            A string representing the nucleotide sequence, where each position 
+            A string representing the nucleotide sequence, where each position
             corresponds to a base in the reference genome.
         """
+        if is_cleansweep2_vcf(vcf):
+            return self.cleansweep2_vcf_to_seq(vcf, min_dp=min_dp)
+
         # Read input VCF
         vcf_df = VCF(vcf).read(None)
 
@@ -207,6 +221,67 @@ class Collection:
 
         # Trim the sequence to the last position and return as a string
         return "".join(seq[:last_pos])
+
+    def cleansweep2_vcf_to_seq(self, vcf: File, min_dp: int = 10) -> str:
+        """
+        Convert a VCF of CleanSweep 2 to the target's sequence.
+
+        A CleanSweep 2 VCF has one line per alt allele, so GT alone does not give the
+        target's bases at a site where the target carries one alt allele (GT 1) and not
+        another (GT 0). The bases come from the TA field instead (the alleles the target
+        carries at the site):
+
+        - the base of a position is the IUPAC code of its TA alleles;
+        - it is N if any line of the position has GT "." or a total depth (DP) below
+          ``min_dp``, if TA is missing, or if the position is not in the VCF.
+
+        Each contig gives one sequence of its length (from the ``##contig`` header lines),
+        and the contigs are concatenated in header order, so the sequences of all samples
+        have the same length.
+
+        Parameters
+        ----------
+        vcf : File
+            VCF written by ``cleansweep filter``.
+        min_dp : int, optional
+            Minimum total depth. Default is 10.
+
+        Returns
+        -------
+        str
+            The sequence.
+        """
+        import pysam
+        from cleansweep.mpileup import bcftools_query
+
+        with pysam.VariantFile(str(vcf)) as handle:
+            contigs = {name: contig.length for name, contig in handle.header.contigs.items()}
+        if any(length is None for length in contigs.values()):
+            raise ValueError(f"{vcf} has ##contig lines without a length.")
+
+        output = bcftools_query(vcf, "%CHROM\t%POS\t%INFO/DP\t%INFO/TA\t[%GT]\n")
+        sequences = {name: np.full(length, "N", dtype="<U1") for name, length in contigs.items()}
+
+        if output:
+            lines = pd.read_csv(StringIO(output), sep="\t", header=None,
+                                names=["chrom", "pos", "dp", "ta", "gt"],
+                                dtype={"chrom": str, "ta": str, "gt": str},
+                                na_values={"dp": ["."]}, keep_default_na=False)
+            # A no call, or too few reads, on any line makes the position N
+            lines["no_call"] = lines["gt"].eq(".") | ~(lines["dp"].fillna(0) >= min_dp)
+            sites = lines.groupby(["chrom", "pos"], sort=False) \
+                .agg(no_call=("no_call", "max"), ta=("ta", "first")).reset_index()
+
+            # The IUPAC code of each distinct TA value ("A,G" -> "R"; "." -> N)
+            codes = {ta: IUPAC_CODES.get("".join(sorted(ta.split(","))), "N")
+                     if ta != "." else "N" for ta in sites["ta"].unique()}
+            sites["base"] = np.where(sites["no_call"], "N", sites["ta"].map(codes))
+
+            for chrom, rows in sites.groupby("chrom", sort=False):
+                if chrom in sequences:
+                    sequences[chrom][rows["pos"].to_numpy() - 1] = rows["base"].to_numpy()
+
+        return "".join("".join(sequence) for sequence in sequences.values())
     
     def find_outliers(
         self,

@@ -1,47 +1,20 @@
-#%%
-from cleansweep.vcf import VCF
-from cleansweep.typing import File, Directory
+"""Finding the reference FASTAs of the strains of a sample from StrainGST results."""
+
 from dataclasses import dataclass
-from typing import Union, List
-from typing_extensions import Self
-from pathlib import Path
-import pandas as pd
 import logging
+from pathlib import Path
+from typing import List, Union
+
+import pandas as pd
+
+from cleansweep.typing import Directory, File
 
 FilePath = Union[str, Path]
 
-@dataclass
-class InputLoader:
 
-    def load_vcf(self, vcf: File, query: str, **kwargs) -> pd.DataFrame:
-
-        self.__path_exists(vcf)
-        return VCF(vcf).read(
-            chrom=query, 
-            exclude = "\'INFO/AC = 0 & REF!=\".\" & ALT!=\".\"\'",
-            collapse = True,
-            **kwargs
-        )
-
-    def __path_exists(self, path: FilePath) -> None:
-
-        if not Path(path).exists():
-            raise FileNotFoundError(f"Could not find {str(path)}.")
-    
-    def load(
-        self, 
-        vcf: FilePath, 
-        query: str, 
-        *, 
-        vcf_kwargs: dict = {}
-    ) -> Self:
-
-        self.vcf = self.load_vcf(vcf, query, **vcf_kwargs)
-
-        return self
-    
 @dataclass
 class StrainGSTParser:
+    """Find the FASTA of each strain detected by StrainGST in a sample."""
 
     def get_references(
         self,
@@ -49,7 +22,32 @@ class StrainGSTParser:
         straingst_strains: List[File],
         database_dir: Directory
     ) -> dict:
-        
+        """
+        The FASTAs of the target strain and of the background strains of a sample.
+
+        Parameters
+        ----------
+        query : str
+            Name of the target strain, as in the StrainGST results.
+        straingst_strains : list of str or Path
+            StrainGST result files (TSV, with a ``strain`` column) of the sample.
+        database_dir : str or Path
+            Folder with the strains' FASTAs (``[strain].fa``, searched recursively).
+
+        Returns
+        -------
+        dict
+            ``"query"``: the target's FASTA; ``"background"``: the FASTAs of every other
+            detected strain.
+
+        Raises
+        ------
+        ValueError
+            If the target is not among the detected strains.
+        RuntimeError
+            If a strain has no FASTA, or several.
+        """
+
         # Read StrainGST output files and concatenate
         logging.debug(
             f"Reading the StrainGST output files in {', '.join([str(x) for x in straingst_strains])}..."
@@ -107,6 +105,26 @@ class StrainGSTParser:
         strain: str,
         database_dir: Directory
     ) -> str:
+        """
+        The FASTA of a strain: the one file matching ``**/*[strain].fa`` in the database.
+
+        Parameters
+        ----------
+        strain : str
+            Strain name.
+        database_dir : str or Path
+            Database folder.
+
+        Returns
+        -------
+        str
+            Path to the FASTA.
+
+        Raises
+        ------
+        RuntimeError
+            If no file, or several, match.
+        """
 
         database_dir = Path(database_dir)
 

@@ -210,3 +210,64 @@ class TestWriteMsa:
         out = tmp_path / "out2.fasta"
         col.write_msa({"s1": "ACGT"}, out)
         assert out.exists() and out.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# CleanSweep 2 VCFs (one line per alt allele; bases from the TA field)
+# ---------------------------------------------------------------------------
+
+def _cleansweep2_vcf(path, lines, contigs=(("c1", 6), ("c2", 3))):
+    """
+    Write a VCF with CleanSweep 2's header. lines: (chrom, pos, ref, alt, filter, gt, dp, ta).
+    """
+    import pysam
+    from cleansweep.vcf import build_header
+
+    header = build_header("sample", dict(contigs), command="pytest")
+    with pysam.VariantFile(str(path), "wz", header=header) as out:
+        for chrom, pos, ref, alt, filter_value, gt, dp, ta in lines:
+            record = out.new_record(contig=chrom, start=pos - 1, stop=pos,
+                                    alleles=(ref, alt or "."), filter=filter_value)
+            record.info["DP"] = dp
+            if ta:
+                record.info["TA"] = tuple(ta.split(","))
+            record.samples["sample"]["GT"] = (None,) if gt == "." else (int(gt),)
+            out.write(record)
+    return path
+
+
+class TestCleanSweep2VcfToSeq:
+
+    def test_sequence(self, tmp_path, col):
+        vcf = _cleansweep2_vcf(tmp_path / "s.vcf.gz", [
+            ("c1", 1, "A", None, "LowAltBC", "0", 30, "A"),
+            # The target carries the reference allele and G: a GT 1 line and a GT 0 line
+            ("c1", 2, "A", "G", "PASS", "1", 30, "A,G"),
+            ("c1", 2, "A", "T", "FAIL", "0", 30, "A,G"),
+            # The target carries C only (LowRefBC)
+            ("c1", 3, "T", "C", "LowRefBC", "1", 30, "C"),
+            ("c1", 3, "T", "G", "FAIL", "0", 30, "C"),
+            # A no call on one line makes the position N
+            ("c1", 4, "G", "A", "PASS", "1", 30, "A"),
+            ("c1", 4, "G", "T", "NoCall", ".", 30, "A"),
+            # Too few reads
+            ("c1", 5, "C", None, "LowCov", ".", 4, None),
+            # c1:6 is not covered; c2 has one covered position
+            ("c2", 2, "G", None, "LowAltBC", "0", 20, "G"),
+        ])
+        seq = col.vcf_to_seq(vcf=vcf, min_dp=10)
+        # c1 (6 bp) then c2 (3 bp), sized by the ##contig lengths
+        assert seq == "ARCNNN" + "NGN"
+
+    def test_min_coverage(self, tmp_path, col):
+        vcf = _cleansweep2_vcf(tmp_path / "s.vcf.gz", [
+            ("c1", 1, "A", None, "LowAltBC", "0", 15, "A")], contigs=(("c1", 1),))
+        assert col.vcf_to_seq(vcf=vcf, min_dp=10) == "A"
+        assert col.vcf_to_seq(vcf=vcf, min_dp=20) == "N"
+
+    def test_same_length_for_every_sample(self, tmp_path, col):
+        a = _cleansweep2_vcf(tmp_path / "a.vcf.gz", [("c1", 1, "A", None, "LowAltBC", "0",
+                                                       30, "A")])
+        b = _cleansweep2_vcf(tmp_path / "b.vcf.gz", [("c2", 3, "A", "G", "PASS", "1", 30,
+                                                       "G")])
+        assert len(col.vcf_to_seq(vcf=a)) == len(col.vcf_to_seq(vcf=b)) == 9

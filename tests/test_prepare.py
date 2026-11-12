@@ -96,3 +96,96 @@ class TestCleanSweepPrepareCLI:
         ]
         subprocess.run(cmd, capture_output=True, check=True)
         assert (outdir / "cleansweep.prepare.swp").exists()
+
+
+class TestPrepareV2MultiContig:
+    """Prepare with a two-contig target and a two-contig background (format version 2)."""
+
+    @pytest.fixture(scope="class")
+    def prepared(self, tmp_path_factory):
+        import numpy as np
+
+        from cleansweep.nucmer import NucmerAlignment
+
+        rng = np.random.default_rng(501)
+
+        def rand(n):
+            return "".join(rng.choice(list("ACGT"), n))
+
+        def mutate(s):
+            # A SNP every 200 bp, from the 100th base
+            s = list(s)
+            for i in range(100, len(s), 200):
+                s[i] = {"A": "C", "C": "G", "G": "T", "T": "A"}[s[i]]
+            return "".join(s)
+
+        def revcomp(s):
+            return s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+        directory = tmp_path_factory.mktemp("prepare_v2")
+        t_a, t_b = rand(6000), rand(4000)
+        # bX carries tA 1000-4000 (forward); bY carries tB 500-3000 (reverse strand)
+        b_x = rand(1500) + mutate(t_a[999:4000]) + rand(1000)
+        b_y = rand(800) + revcomp(mutate(t_b[499:3000])) + rand(700)
+        (directory / "target.fa").write_text(f">tA\n{t_a}\n>tB\n{t_b}\n")
+        (directory / "bg.fa").write_text(f">bX\n{b_x}\n>bY\n{b_y}\n")
+        data = NucmerAlignment(min_identity=0.95, min_length=150).prepare(
+            directory / "target.fa", [directory / "bg.fa"], directory / "out", keep_tmp=True)
+        return directory, data, {"tA": t_a, "tB": t_b, "bX": b_x, "bY": b_y}
+
+    def test_contigs_and_format(self, prepared):
+        from cleansweep.prepare_data import load_prepare
+
+        directory, data, _ = prepared
+        loaded = load_prepare(directory / "out" / "cleansweep.prepare.swp")
+        assert loaded.format_version == 2
+        assert loaded.contigs == {"tA": 6000, "tB": 4000}
+        assert loaded.has_backgrounds
+        assert set(loaded.backgrounds.contig) == {"bX", "bY"}
+        assert set(loaded.backgrounds.strain) == {"bg"}
+
+    def test_markers_per_contig(self, prepared):
+        _, data, _ = prepared
+        markers = data.markers
+        assert set(markers.background_strain) == {"bg"}
+        assert set(zip(markers.contig, markers.background_contig)) == {("tA", "bX"),
+                                                                         ("tB", "bY")}
+        # The planted SNPs of tA (0-based 999 + 100 + 200 k, i.e. 1-based 1100 + 200 k)
+        assert set(range(1100, 4000, 200)) <= set(markers[markers.contig == "tA"].position)
+
+    def test_gaps_per_contig(self, prepared):
+        _, data, _ = prepared
+        coords = _read_coords(prepared[0] / "out" / "tmp" / "nucmer.0.coords")
+        for contig, length in data.contigs.items():
+            aligned = coords[coords.ref == contig]
+            starts = aligned[["ref_start", "ref_end"]].min(axis=1)
+            ends = aligned[["ref_start", "ref_end"]].max(axis=1)
+            covered = set()
+            for start, end in zip(starts, ends):
+                covered.update(range(start, end + 1))
+            gaps = data.gaps[data.gaps.contig == contig]
+            gap_positions = set()
+            for start, end in zip(gaps.start, gaps.end):
+                gap_positions.update(range(start, end + 1))
+            # The gaps are exactly the positions outside the alignments
+            assert gap_positions == set(range(1, length + 1)) - covered
+
+    def test_masks_per_contig(self, prepared):
+        directory, _, sequences = prepared
+        from Bio import SeqIO
+
+        coords = _read_coords(directory / "out" / "tmp" / "nucmer.0.coords")
+        records = {r.id: str(r.seq) for r in SeqIO.parse(directory / "out" /
+                                                         "cleansweep.reference.fa", "fasta")}
+        assert records["tA"] == sequences["tA"] and records["tB"] == sequences["tB"]
+        for contig in ("bX", "bY"):
+            rows = coords[coords["query"] == contig]
+            start = int(rows[["query_start", "query_end"]].min(axis=1).min())
+            end = int(rows[["query_start", "query_end"]].max(axis=1).max())
+            # Only this contig's own alignment is cut out
+            assert records[contig] == sequences[contig][:start - 1] + sequences[contig][end:]
+
+
+def _read_coords(path):
+    from cleansweep.nucmer import NucmerAlignment
+    return NucmerAlignment().read_coords(path)
