@@ -1,3 +1,4 @@
+"""The ``cleansweep inspect`` subcommand."""
 import argparse
 from pathlib import Path
 from typing import List
@@ -16,10 +17,17 @@ class InspectCmd(Subcommand):
     """Creates plots and computes statistics about the CleanSweep filtering results."""
 
     def add_arguments(
-        self, 
+        self,
         parser: argparse.ArgumentParser
     ):
-        
+        """Add the ``cleansweep inspect`` options to a parser.
+
+        Parameters
+        ----------
+        parser : argparse.ArgumentParser
+            Parser of the ``inspect`` subcommand.
+        """
+
         parser.add_argument(
             "input", 
             type=str, 
@@ -35,7 +43,7 @@ class InspectCmd(Subcommand):
             type = str,
             required = False,
             help = "Output .filter.swp file from CleanSweep. Required if --how includes \
-\"stats\"."
+\"stats\", \"query-depths\" or \"all\"."
         )
         parser.add_argument(
             "--how",
@@ -159,7 +167,58 @@ Defaults to %(default)s."
         **kwargs
 
     ):
-        
+        """Run ``cleansweep inspect``.
+
+        Depending on ``how``, writes to the output folder:
+
+        - ``cleansweep.info.json`` (``stats``): statistics from
+          :meth:`cleansweep.inspect.Inspector.report`;
+        - ``cleansweep.allele_depths.<format>`` (``allele-depths``): see
+          :class:`cleansweep.plots.AlleleDepthsPlot`;
+        - ``cleansweep.query_depths.<format>`` (``query-depths``): see
+          :class:`cleansweep.plots.QueryDepthsPlot`.
+
+        ``all`` creates all three.
+
+        Parameters
+        ----------
+        input : File
+            VCF file written by ``cleansweep filter``.
+        output : Directory
+            Output folder. Created if it does not exist (its parent must exist).
+        cleansweep : File or None
+            ``cleansweep.filter.swp`` file written by ``cleansweep filter``.
+            Required for ``stats`` and ``query-depths``.
+        how : list of str
+            Outputs to create: ``stats``, ``allele-depths``, ``query-depths``
+            and/or ``all``.
+        fig_format : list of str
+            Figure file formats (e.g. ``["png", "pdf"]``).
+        ad_width, ad_height : int
+            Size of the allele depths figure, in inches.
+        ad_log : bool
+            If True, the allele depths plot uses log scales.
+        qd_width, qd_height : int
+            Size of the query depths figure, in inches.
+        qd_log : bool
+            If True, the query depths plot uses a log scale.
+        qd_bins : int or None
+            Number of bins of the query depths histogram (10 if None).
+
+        Raises
+        ------
+        ValueError
+            If ``cleansweep`` is missing but needed.
+        """
+
+        # The statistics and the query depths plot need the .filter.swp file
+        needs_filter = [x for x in ["stats", "query-depths"] if x in how or "all" in how]
+        if cleansweep is None and needs_filter:
+            raise ValueError(
+                f"--how includes {' and '.join(needs_filter)} but no cleansweep .filter.swp file "
+                "was provided (--cleansweep)."
+            )
+
         # Create output directory
         outdir = Path(output)
         outdir.mkdir(
@@ -198,11 +257,6 @@ Defaults to %(default)s."
             "all" in how
         ):
 
-            if cleansweep is None:
-                raise ValueError(
-                    "--how includes \"stats\" but no cleansweep .filter.swp file was provided."
-                )
-            
             inspector = Inspector()
             report = inspector.report(
                 vcf = vcf,

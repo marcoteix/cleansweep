@@ -1,4 +1,8 @@
-"""Unit tests for Inspector.cleansweep_info() — mock VCFFilter objects, no I/O."""
+"""Tests for statistics and plots about filter results (cleansweep.inspect, cleansweep.plots)."""
+import json
+import subprocess
+
+import pandas as pd
 import pytest
 from scipy import stats as sps
 
@@ -6,6 +10,9 @@ from cleansweep.coverage import CoverageEstimator
 from cleansweep.filter import VCFFilter
 from cleansweep.inspect import Inspector
 from cleansweep.mcmc import BaseCountFilter
+from cleansweep.plots import AlleleDepthsPlot
+from cleansweep.vcf import VCF
+from conftest import PILON_TRUE_VARIANTS
 
 
 @pytest.fixture
@@ -106,3 +113,52 @@ class TestCleanSweepInfoMixture:
         nb = Inspector().cleansweep_info(mixture_filter)["Negative Binomial parameters"]
         expected = sps.nbinom(nb["r"], nb["p"]).mean()
         assert nb["mean"] == pytest.approx(expected)
+
+
+class TestVcfStats:
+
+    def test_counts_per_filter(self, pilon_filter_output):
+        vcf = VCF(pilon_filter_output / "cleansweep.variants.vcf").read(chrom=None)
+        stats = Inspector().vcf_stats(vcf)
+        assert stats["Number of variants"] == len(vcf)
+        per_filter = stats["Number of variants per CleanSweep filter"]
+        assert per_filter["PASS"] == len(PILON_TRUE_VARIANTS)
+        assert sum(per_filter.values()) == len(vcf)
+
+
+class TestAlleleDepthsPlot:
+
+    def test_missing_column_raises(self):
+        vcf = pd.DataFrame({"ref_bc": [1], "alt_bc": [2], "filter": ["PASS"], "chrom": ["c"]})
+        with pytest.raises(ValueError, match="p_alt"):
+            AlleleDepthsPlot().plot(vcf)
+
+    def test_empty_vcf_raises(self):
+        vcf = pd.DataFrame(columns=["ref_bc", "alt_bc", "filter", "p_alt", "chrom"])
+        with pytest.raises(ValueError, match="empty"):
+            AlleleDepthsPlot().plot(vcf)
+
+
+class TestInspectCLI:
+
+    def test_all_outputs(self, pilon_filter_output, tmp_path):
+        outdir = tmp_path / "inspect"
+        rc = subprocess.run(
+            [
+                "cleansweep", "inspect",
+                str(pilon_filter_output / "cleansweep.variants.vcf"), str(outdir),
+                "--cleansweep", str(pilon_filter_output / "cleansweep.filter.swp"),
+                "--how", "all", "--fig-format", "png", "svg",
+            ],
+            capture_output=True,
+        )
+        assert rc.returncode == 0, rc.stderr.decode()
+
+        for name in ("allele_depths", "query_depths"):
+            for fmt in ("png", "svg"):
+                assert (outdir / f"cleansweep.{name}.{fmt}").stat().st_size > 0
+
+        report = json.loads((outdir / "cleansweep.info.json").read_text())
+        info = report["CleanSweep filter information"]
+        assert info["Fitting method"] == "fast"
+        assert report["VCF statistics"]["Number of variants per CleanSweep filter"]["PASS"] == 20

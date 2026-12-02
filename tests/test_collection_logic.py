@@ -10,6 +10,7 @@ from cleansweep.collection import (
     combine_duplicates,
     load_reference,
     pack_sequences,
+    sample_name,
 )
 
 
@@ -391,3 +392,29 @@ class TestRemovePrivateFromMatrix:
         Collection.remove_private_from_matrix(matrix, 0, np.frombuffer(b"TTTT", dtype=np.uint8))
         assert matrix[0].tobytes().decode() == "ATCG"
 
+
+
+# ---------------------------------------------------------------------------
+# Sample names
+# ---------------------------------------------------------------------------
+
+class TestSampleNames:
+
+    @pytest.mark.parametrize("file_name", [
+        "sample1.vcf", "sample1.vcf.gz", "sample1.vcf.bgz", "sample1.bcf", "sample1.txt",
+    ])
+    def test_name_is_file_name_without_extension(self, file_name):
+        assert sample_name(f"path/to/{file_name}") == "sample1"
+
+    def test_dots_before_the_extension_are_kept(self):
+        assert sample_name("run.2/sample.1.vcf.gz") == "sample.1"
+
+    def test_duplicate_names_raise(self, tmp_path):
+        for folder in ("run1", "run2"):
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / "sample.vcf").touch()
+        with pytest.raises(ValueError, match="same name"):
+            Collection(
+                vcfs=[tmp_path / "run1" / "sample.vcf", tmp_path / "run2" / "sample.vcf"],
+                output=tmp_path / "out.fasta",
+            )

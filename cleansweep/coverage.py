@@ -1,17 +1,12 @@
+"""Estimation of the depth of coverage of the target strain."""
 from functools import partial
 import random
-from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
-from sklearn.mixture import BayesianGaussianMixture as DPGMM
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import Pipeline
 import pandas as pd
 import numpy as np
-from typing import List, Tuple, Union, Collection, Callable, Any
-from cleansweep.vcf import VCF, get_info_value
+from typing import Tuple, Union
+from cleansweep.vcf import get_info_value
 from cleansweep.typing import File
-from warnings import warn
 from scipy import stats as sps
-from scipy.stats import rv_continuous, multivariate_normal, norm
 from scipy.optimize import minimize
 from scipy.special import gammaln
 from numpy.typing import ArrayLike
@@ -20,107 +15,34 @@ import subprocess
 import io
 import logging
 
-class CoverageFilter:
-
-    def __init__(self, random_state: int = 23):
-        self.random_state = random_state
-    
-    def fit(self, vcf: pd.DataFrame, query_coverage: float, p_threshold: float = .01, **kwargs) -> pd.DataFrame:
-        """Fits a Gaussian Mixture Model with two components to the total_depth of coverage of all 
-        variants. Excludes variants assigned to the component of highest mean. The scale parameter
-        allows for an adjustment of the FDR by altering the threshold of assignment.
-
-        Args:
-            vcf (pd.DataFrame): DataFrame generated from a VCF object. Must have a `total_depth` column
-                or a TD tag in the `info` column.
-            p_threshold (float, optional): Minimum CDF of the estimated total_depth of coverage
-                distribution from correctly called variants for a variant to be included. Controls 
-                the FDR. The default is 0.01.
-
-        Returns:
-            pd.DataFrame: VCF DataFrame with a `coverage_filter` column appended. Excluded 
-                variants have the `coverage_filter` value set to `HighCov`; kept variants have it
-                set to `PASS`.
-        """
-
-        gm = Pipeline([
-            ("scaler", StandardScaler()),
-            ("gmm", GaussianMixture(n_components=2, random_state=self.random_state, **kwargs))
-        ])
-        vcf = self.add_total_depth(vcf)
-        gm.fit(vcf[["total_depth"]].values)
-        preds = pd.Series(gm.predict(vcf[["total_depth"]].values), index=vcf.index)
-
-        # For each component, set it as "to keep" if the probability of observing its mean 
-        # or a smaller value is less than p_threshold, assuming that the coverage of the
-        # query follows a Poisson distribution
-        means = self.get_means(model=gm)
-        distributions = [self.get_distribution(gmm=gm.named_steps["gmm"], include_grp=i) for i in range(2)]
-        distributions = [x for x in distributions if self.score_distribution(distribution=x, 
-            query_coverage=query_coverage, gmm=gm)]
-
-        # Get p-values
-        vcf = vcf.assign(coverage_p = vcf.total_depth.apply(
-            partial(self.get_p, distributions=distributions, gmm=gm)))
-        
-        vcf = vcf.assign(coverage_filter=vcf.coverage_p.lt(p_threshold) \
-            .replace({True: "HighCov", False: "PASS"}))
-
-        if not gm.named_steps["gmm"].converged_:
-            warn(f"The coverage GMM did not converge. Try increasing the number of iterations.")
-        # Keep the GMM object for diagnosis
-        self.coverage_gmm = gm
-
-        return vcf
-    
-    def score_distribution(self, distribution: rv_continuous, query_coverage: float, gmm: Pipeline) -> float:
-
-        # Scale the query coverage
-        query_cov_t = gmm.named_steps["scaler"].transform(np.array([[query_coverage]]))
-        # How extreme is the expected coverage in the distribution?
-        p_val = distribution.cdf(query_cov_t[0,0])
-
-        return p_val>.1
-    
-    def get_p(self, value: Union[int, float, Collection], distributions: Collection[rv_continuous], gmm: Pipeline):
-        
-        # Transform value
-        value_t = gmm.named_steps["scaler"].transform(np.array([[value]]))
-
-        p_vals = [1-distribution.cdf(value_t[0,0]) for distribution in distributions]
-        if not len(p_vals): return 0.0
-        else: return max(p_vals)
-    
-    def get_distribution(self, gmm: GaussianMixture, include_grp: int) -> Any:
-
-        if gmm.means_.shape[1] > 1:
-            means = gmm.means_[include_grp]
-            cov = gmm.covariances_[include_grp]
-            return multivariate_normal(means, cov)
-        else:
-            means = gmm.means_[include_grp][0]
-            sd = gmm.covariances_[include_grp][0][0]
-
-            return norm(means, sd)
-    
-    def filter(self, vcf: pd.DataFrame) -> pd.DataFrame:
-
-        return vcf[vcf.coverage_filter.eq("PASS")]
-    
-    def get_means(self, model: Pipeline) -> List[float]:
-
-        return model.named_steps["scaler"] \
-            .inverse_transform(model.named_steps["gmm"].means_)
-    
-    def add_total_depth(self, vcf: pd.DataFrame):
-
-        if not hasattr(vcf, "total_depth"):
-            return vcf.assign(total_depth=vcf["info"] \
-                .apply(partial(get_info_value, tag="TD", dtype=int)))
-        else: return vcf
-
 @dataclass
 class CoverageEstimator:
+    """Estimates the depth of coverage of the target strain.
+
+    The depth of coverage is measured at sites that only the target strain has
+    (the "gaps" found by ``cleansweep prepare``: regions of the target reference
+    that no background reference aligns to). At those sites, every read comes
+    from the target strain, so their depths show how deeply the target strain
+    was sequenced.
+
+    Parameters
+    ----------
+    random_state : int, optional
+        Seed used to pick the sites. Defaults to 23.
+
+    Attributes
+    ----------
+    depths : numpy.ndarray
+        Depths of coverage read by :meth:`read` (before removing low coverage
+        sites).
+    distribution_ : scipy.stats.rv_discrete or None
+        Negative Binomial distribution fitted by :meth:`fit` (only when
+        ``use_mle=True``), otherwise None.
+    r, p : float
+        Negative Binomial parameters (number of successes and success
+        probability, as in :data:`scipy.stats.nbinom`). Only set when
+        ``use_mle=True``.
+    """
 
     random_state: int = 23
 
@@ -133,6 +55,32 @@ class CoverageEstimator:
         min_depth: int = 0,
         **kwargs
     ) -> float:
+        """Estimate the depth of coverage of the target strain from a VCF file.
+
+        Parameters
+        ----------
+        vcf : File
+            Pilon VCF file (bgzip-compressed and indexed) with a ``DP`` INFO tag
+            at every site.
+        query : str
+            Contig of the target strain.
+        gaps : pandas.DataFrame
+            Regions of the target strain not shared with any background strain,
+            from the ``cleansweep prepare`` output: indexed by ``start`` with an
+            ``end`` column (1-based, inclusive; ``end`` is -1 for "until the end
+            of the contig").
+        n_lines : int, optional
+            Maximum number of sites used. Defaults to 100000.
+        min_depth : int, optional
+            Sites with a lower depth are ignored. Defaults to 0.
+        **kwargs
+            Passed to :meth:`estimate` (e.g. ``use_mle=True``).
+
+        Returns
+        -------
+        float
+            Median depth of coverage of the target strain.
+        """
 
         # Read depths from a VCF file
         depths = self.read(
@@ -161,13 +109,32 @@ class CoverageEstimator:
         gaps: pd.DataFrame,
         n_lines: int = 100000
     ) -> ArrayLike:
-        
+        """Read the depth of coverage of a random sample of sites in the gaps.
+
+        Parameters
+        ----------
+        vcf : File
+            Pilon VCF file, bgzip-compressed and indexed.
+        query : str
+            Contig of the target strain.
+        gaps : pandas.DataFrame
+            Regions to read, as in :meth:`fit`.
+        n_lines : int, optional
+            Maximum number of sites read. Defaults to 100000.
+
+        Returns
+        -------
+        numpy.ndarray
+            Depth of coverage (``DP``) of each sampled site. Also stored in
+            :attr:`depths`.
+        """
+
         # Load VCF and downsample
 
         logging.debug(
             f"Downsampling {str(vcf)} to {n_lines} lines..."
         )
-                
+
         vcf_df = self.downsample_vcf_depths(
             vcf = vcf,
             query = query,
@@ -178,7 +145,7 @@ class CoverageEstimator:
         logging.debug(
             f"The downsampled VCF has {len(vcf_df)} variants."
         )
-        
+
         # Exctract depth of coverage at each position
         self.depths = vcf_df[7].apply(
             partial(
@@ -193,13 +160,32 @@ class CoverageEstimator:
         )
 
         return self.depths
-    
+
     def estimate(
         self,
         depths: ArrayLike,
         use_mle: bool = False,
         **kwargs
     ) -> Tuple[float, Union[None, sps.rv_discrete]]:
+        """Summarise depths of coverage.
+
+        Parameters
+        ----------
+        depths : array-like
+            Depths of coverage of the target strain.
+        use_mle : bool, optional
+            If True, also fits a Negative Binomial distribution to the depths by
+            maximum likelihood (see :meth:`_fit_nbinom_mle`) and stores its
+            parameters in :attr:`r` and :attr:`p`. Defaults to False.
+        **kwargs
+            Ignored.
+
+        Returns
+        -------
+        tuple
+            The median depth, and the fitted distribution (a frozen
+            :data:`scipy.stats.nbinom`) or None if ``use_mle`` is False.
+        """
 
         dist = None
 
@@ -220,7 +206,20 @@ class CoverageEstimator:
 
         Uses a reparametrisation (log r, logit p) so that L-BFGS-B optimises
         over an unconstrained space, guaranteeing r > 0 and 0 < p < 1
-        regardless of the data variance.
+        regardless of the data variance. The optimiser starts from the
+        method-of-moments estimates, clamped to valid values.
+
+        Parameters
+        ----------
+        depths : array-like
+            Observed depths of coverage.
+
+        Returns
+        -------
+        tuple of float
+            ``(r, p)``, in the parametrisation of :data:`scipy.stats.nbinom`.
+            If the optimiser does not converge, logs a warning and returns the
+            best values found.
         """
         depths = np.asarray(depths, dtype=float)
 
@@ -262,17 +261,47 @@ class CoverageEstimator:
         gaps: pd.DataFrame,
         n_lines: int = 100000,
     ) -> pd.DataFrame:
-        
+        """Read a random sample of VCF records inside the gaps.
+
+        Reads all records in the gaps with ``bcftools view -r``, shuffles them
+        with a generator seeded with :attr:`random_state`, and keeps the first
+        ``n_lines``.
+
+        Parameters
+        ----------
+        vcf : File
+            Pilon VCF file, bgzip-compressed and indexed.
+        query : str
+            Contig of the target strain.
+        gaps : pandas.DataFrame
+            Regions to read, as in :meth:`fit`.
+        n_lines : int, optional
+            Maximum number of records returned. Defaults to 100000.
+
+        Returns
+        -------
+        pandas.DataFrame
+            The sampled records, without header and with integer column names
+            (column 7 is INFO).
+
+        Raises
+        ------
+        ValueError
+            If ``gaps`` is empty.
+        RuntimeError
+            If bcftools reports an error.
+        """
+
         gaps = gaps.reset_index()
 
         if not len(gaps):
             raise ValueError(
                 f"Found no gaps. Cannot estimate the query depth of coverage."
             )
-        
+
         # Create a string for the bcftools view region option
         region = ",".join(
-            [ 
+            [
                 query + ":" + str(x.start) + "-" + str(
                     x.end
                     if x.end != -1
@@ -282,18 +311,11 @@ class CoverageEstimator:
             ]
         )
 
-        # Pick n_lines at random from the VCF file
+        # Read all records in the gaps
         view_cmd = ["bcftools", "view", "-H", str(vcf), "-r", region]
-        shuf_cmd = ["shuf", "-n", str(n_lines)]
-        shuf_cmd = [
-            "python",
-            "-c",
-            f"\'import random, sys; file=sys.stdin.readlines(); random.shuffle(file); print(*file[:{n_lines}], sep='\n')\'"
-        ]
 
         logging.debug(
-            f"Downsampling {str(vcf)} with the command \"{' '.join(view_cmd)} | \
-{' '.join(shuf_cmd)}\"..."
+            f"Downsampling {str(vcf)} with the command \"{' '.join(view_cmd)}\"..."
         )
 
         view = subprocess.Popen(
@@ -309,33 +331,17 @@ class CoverageEstimator:
             raise RuntimeError(
                 f"Reading {str(vcf)} failed. Command: {' '.join(view_cmd)}. Reason: {view_errors}."
             )
-        
+
+        # Pick n_lines at random, with a seeded generator for reproducibility
         lines = view_out.splitlines()
-        random.shuffle(lines)
+        random.Random(self.random_state).shuffle(lines)
 
         lines = lines[:n_lines]
 
-        """
-        shuf = subprocess.check_output(
-            shuf_cmd,
-            stdin = view.stdout
-        )
-
         # Read output as a DataFrame
         return pd.read_table(
-            io.StringIO(
-                shuf.decode("utf-8")
-            ), 
-            comment="#", 
-            sep="\t", 
-            header=None
-        )
-
-        """
-        # Read output as a DataFrame
-        return pd.read_table(
-            io.StringIO("\n".join(lines)), 
-            comment="#", 
-            sep="\t", 
+            io.StringIO("\n".join(lines)),
+            comment="#",
+            sep="\t",
             header=None
         )

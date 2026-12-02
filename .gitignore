@@ -1,4 +1,5 @@
 sandbox/
+prompts/
 
 # Development tests
 tests.deprecated/

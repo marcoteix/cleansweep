@@ -38,6 +38,9 @@ _IUPAC_CODE_BYTES = {k: np.uint8(ord(v)) for k, v in IUPAC_CODES.items()}
 
 _QUERY_COLUMNS = ["chrom", "pos", "ref", "alt", "dp", "gt"]
 
+# Extensions removed from VCF file names to get sample names (see sample_name).
+VCF_EXTENSIONS = (".vcf.gz", ".vcf.bgz", ".vcf", ".bcf")
+
 
 def open_fasta(file: File, mode: str = "r"):
     """
@@ -128,6 +131,33 @@ def include_expression(min_dp: int) -> str:
     )
 
 
+def sample_name(vcf: File) -> str:
+    """
+    Return the name used for a VCF in the alignment.
+
+    The name is the file name without its VCF extension (``.vcf``,
+    ``.vcf.gz``, ``.vcf.bgz`` or ``.bcf``), so both ``sample1.vcf`` and
+    ``sample1.vcf.gz`` become ``sample1``. Other file names lose only their
+    last extension. The sample name inside the VCF is not used, because Pilon
+    always calls it "SAMPLE".
+
+    Parameters
+    ----------
+    vcf : File
+        Path to the VCF file.
+
+    Returns
+    -------
+    str
+        Sample name.
+    """
+    file_name = Path(vcf).name
+    for extension in VCF_EXTENSIONS:
+        if file_name.endswith(extension):
+            return file_name[:-len(extension)]
+    return Path(vcf).stem
+
+
 def vcf_samples(vcf: File) -> List[str]:
     """
     Return the sample names declared in the header of a VCF.
@@ -192,12 +222,12 @@ def read_sparse_vcf(vcf: File, min_dp: int = 10) -> pd.DataFrame:
         raise ValueError(
             f"Expected exactly one sample per VCF, but {str(vcf)} has {len(samples)}"
             + (f" ({', '.join(samples)})" if samples else "")
-            + ". CleanSweep collection takes one single-sample VCF per plate swipe."
+            + ". CleanSweep collection takes one single-sample VCF per plate sweep."
         )
 
     vcf_df = VCF(vcf).read(
         chrom=None,
-        include=[include_expression(min_dp)],
+        include=include_expression(min_dp),
         add_base_counts=False,
         filter_indels=False,
     )
@@ -239,7 +269,7 @@ def read_reference_calls(
     """
     vcf_df = VCF(vcf).read(
         chrom=None,
-        exclude=[include_expression(min_dp)],
+        exclude=include_expression(min_dp),
         add_base_counts=False,
         filter_indels=False,
     )
@@ -418,6 +448,45 @@ def sequences_to_matrix(
 
 @dataclass
 class Collection:
+    """
+    Builds a multiple sequence alignment (MSA) from CleanSweep VCFs.
+
+    Each VCF becomes one sequence, named with `sample_name`. Call `msa` to build
+    the alignment and write it to `output`.
+
+    Parameters
+    ----------
+    vcfs : list of File
+        One single-sample VCF per plate sweep, as written by `cleansweep filter`.
+        Their names (see `sample_name`) must all be different.
+    output : File
+        Output FASTA file.
+    reference : File or None, optional
+        Reference FASTA used for variant calling (optionally gzip-compressed).
+        If given, the alignment spans the whole reference and positions with no
+        VCF record take the reference base. Default is None.
+    alpha : float, optional
+        Sensitivity of the outlier filter; must be greater than 0. Larger values
+        flag fewer samples. Default is 10.0.
+    min_coverage : int, optional
+        Positions with a lower depth of coverage become "N". Default is 10.
+    exclude : bool, optional
+        If True, outlier samples are removed from the alignment; if False, their
+        private SNPs are replaced by the consensus base. Default is False.
+    exclude_log : File or None, optional
+        File where the names of removed samples are written. Requires
+        ``exclude=True``. Default is None.
+    n_threads : int or None, optional
+        Number of threads. None uses all CPU cores. Default is None.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a VCF or the reference does not exist.
+    ValueError
+        If two VCFs have the same name, `alpha` is not positive, `exclude_log`
+        is given without `exclude`, or `n_threads` is less than 1.
+    """
 
     vcfs: List[File]
     output: File
@@ -435,6 +504,16 @@ class Collection:
 
             if not Path(vcf).exists():
                 raise FileNotFoundError(f"VCF {str(vcf)} not found.")
+
+        # Samples are named after their file names, which must be unique
+        names = [sample_name(vcf) for vcf in self.vcfs]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                f"Several VCFs have the same name ({', '.join(duplicates)}). Samples are "
+                "named after their VCF file names, so give each VCF a different file "
+                "name (e.g. sample1.vcf.gz, sample2.vcf.gz)."
+            )
 
         if self.reference is not None and not Path(self.reference).exists():
             raise FileNotFoundError(f"Reference FASTA {str(self.reference)} not found.")
@@ -548,6 +627,12 @@ class Collection:
         Only positions that differ from the reference in at least one sample are
         held, so the alignment array is proportional to the number of variant and
         low-coverage sites rather than to the genome length.
+
+        Returns
+        -------
+        tuple
+            Sample names, a ``samples x positions`` array of base codes, the
+            reference index of each column, and the reference base codes.
         """
         reference, offsets, lengths = load_reference(self.reference)
 
@@ -583,7 +668,15 @@ class Collection:
         return names, matrix, positions, reference
 
     def __build_dense(self):
-        """Convert every VCF to a full-length sequence, without a reference."""
+        """
+        Convert every VCF to a full-length sequence, without a reference.
+
+        Returns
+        -------
+        tuple
+            Sample names, a ``samples x length`` array of base codes, and None
+            twice (no reference positions and no reference sequence).
+        """
         with ThreadPool(processes=self.n_threads) as pool:
             sequences = dict(pool.starmap(
                 self._vcf_to_seq_item, [(vcf,) for vcf in self.vcfs]
@@ -594,7 +687,15 @@ class Collection:
         return names, matrix, None, None
 
     def _vcf_to_sparse_item(self, vcf, offsets, lengths):
-        return (Path(vcf).stem,) + self.vcf_to_sparse(
+        """
+        Run `vcf_to_sparse` on one VCF and prepend the sample name.
+
+        Returns
+        -------
+        tuple
+            Sample name, alignment indices and base codes.
+        """
+        return (sample_name(vcf),) + self.vcf_to_sparse(
             vcf=vcf,
             offsets=offsets,
             lengths=lengths,
@@ -602,7 +703,15 @@ class Collection:
         )
 
     def _vcf_to_seq_item(self, vcf):
-        return (Path(vcf).stem, self.vcf_to_seq(vcf=vcf, min_dp=self.min_coverage))
+        """
+        Run `vcf_to_seq` on one VCF and pair the result with the sample name.
+
+        Returns
+        -------
+        tuple
+            Sample name and sequence.
+        """
+        return (sample_name(vcf), self.vcf_to_seq(vcf=vcf, min_dp=self.min_coverage))
 
     def vcf_to_sparse(
         self,
@@ -907,6 +1016,14 @@ class Collection:
                 f.write(b"\n")
 
     def __set_n_threads(self):
+        """
+        Check `n_threads`, defaulting to (and capping at) the number of CPU cores.
+
+        Raises
+        ------
+        ValueError
+            If `n_threads` is less than 1.
+        """
         if self.n_threads is None:
             self.n_threads = cpu_count()
         elif self.n_threads < 1:

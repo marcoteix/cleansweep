@@ -5,9 +5,13 @@ All synthetic data is created in a temporary directory shared across the
 entire test session (session scope). No fixture reads from real data files.
 """
 import gzip
+import os
 import subprocess
 import tempfile
 from pathlib import Path
+
+# Draw figures without opening windows (also applies to `cleansweep` subprocesses)
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 import joblib
 import numpy as np
@@ -628,3 +632,156 @@ def filtered_reference(session_tmpdir) -> Path:
     path = session_tmpdir / "filtered_reference.fa"
     _write_fasta(path, CHROM, "A" * CHROM_LEN)
     return path
+
+
+# ---------------------------------------------------------------------------
+# A realistic Pilon VCF, with the FILTER values and INFO tags Pilon writes
+# ---------------------------------------------------------------------------
+PILON_CHROM = "NZ_PILON01.1"
+PILON_LEN = 3_000
+
+# Positions of each kind of site in `pilon_vcf`
+PILON_LOW_COV = list(range(1, 31))                   # DP=2, FILTER LowCov
+PILON_TRUE_VARIANTS = list(range(500, 2500, 100))     # target strain variants
+PILON_BACKGROUND = [455, 555, 655, 755, 855, 955, 1055, 1155, 1255, 1355]  # minority alleles, Amb
+PILON_AMB_LOWCOV = [2605, 2615, 2625, 2635, 2645]     # FILTER "Amb;LowCov"
+PILON_REFVAR = 2705                                   # variant at a SNP between references
+PILON_INDEL = 2805                                    # an insertion
+
+
+def _pilon_info(dp, counts, ac):
+    """INFO string with every tag Pilon writes, in Pilon's order."""
+    af = 0 if ac == 0 else round(max(counts) / max(dp, 1), 2)
+    return (
+        f"DP={dp};TD={dp};BQ=40;MQ=60;QD=40;BC={','.join(str(c) for c in counts)};"
+        f"QP=0,0,0,0;PC={dp};IC=0;DC=0;XC=0;AC={ac};AF={af}"
+    )
+
+
+@pytest.fixture(scope="session")
+def pilon_vcf(session_tmpdir) -> Path:
+    """
+    bgzipped, CSI-indexed VCF in Pilon's format, with a record at every
+    position of a 3 kb contig.
+
+    The target strain has a depth of about 60. Besides reference calls, the
+    file has low coverage sites, target variants, background (minority) alleles
+    that Pilon did not call, sites with FILTER "Amb;LowCov", a variant at a SNP
+    between references, and an indel. See the PILON_* constants.
+    """
+    rng = np.random.default_rng(2024)
+    bases = "ACGT"
+    ref_seq = rng.choice(list(bases), size=PILON_LEN)
+
+    header = [
+        "##fileformat=VCFv4.1",
+        '##FILTER=<ID=PASS,Description="All filters passed">',
+        "##fileDate=20250101",
+        '##source="Pilon version 1.24"',
+        f"##contig=<ID={PILON_CHROM},length={PILON_LEN}>",
+        '##FILTER=<ID=LowCov,Description="Low Coverage of good reads at location">',
+        '##FILTER=<ID=Amb,Description="Ambiguous evidence in haploid genome">',
+        '##FILTER=<ID=Del,Description="This base is in a deletion or change event from another record">',
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Valid read depth; some reads may have been filtered">',
+        '##INFO=<ID=TD,Number=1,Type=Integer,Description="Total read depth including bad pairs">',
+        '##INFO=<ID=PC,Number=1,Type=Integer,Description="Physical coverage of valid inserts across locus">',
+        '##INFO=<ID=BQ,Number=1,Type=Integer,Description="Mean base quality at locus">',
+        '##INFO=<ID=MQ,Number=1,Type=Integer,Description="Mean read mapping quality at locus">',
+        '##INFO=<ID=QD,Number=1,Type=Integer,Description="Variant confidence/quality by depth">',
+        '##INFO=<ID=BC,Number=4,Type=Integer,Description="Count of As, Cs, Gs, Ts at locus">',
+        '##INFO=<ID=QP,Number=4,Type=Integer,Description="Percentage of As, Cs, Gs, Ts weighted by Q & MQ at locus">',
+        '##INFO=<ID=IC,Number=1,Type=Integer,Description="Number of reads with insertion here">',
+        '##INFO=<ID=DC,Number=1,Type=Integer,Description="Number of reads with deletion here">',
+        '##INFO=<ID=XC,Number=1,Type=Integer,Description="Number of reads clipped here">',
+        '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count in genotypes, for each ALT allele, in the same order as listed">',
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Fraction of evidence in support of alternate allele(s)">',
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE",
+    ]
+
+    lines = []
+    for pos in range(1, PILON_LEN + 1):
+        ref = ref_seq[pos - 1]
+        alt = bases[(bases.index(ref) + 1) % 4]
+        counts = [0, 0, 0, 0]
+        depth = int(rng.negative_binomial(40, 40 / (40 + 60)))
+
+        if pos in PILON_LOW_COV:
+            counts[bases.index(ref)] = 2
+            record = (ref, ".", "LowCov", 0, "0/0")
+        elif pos in PILON_TRUE_VARIANTS or pos == PILON_REFVAR:
+            counts[bases.index(alt)] = depth
+            counts[bases.index(ref)] = 1
+            record = (ref, alt, "PASS", 2, "1/1")
+        elif pos in PILON_BACKGROUND:
+            counts[bases.index(ref)] = depth
+            counts[bases.index(alt)] = 15
+            record = (ref, ".", "Amb", 0, "0/0")
+        elif pos in PILON_AMB_LOWCOV:
+            counts[bases.index(ref)] = 10
+            counts[bases.index(alt)] = 10
+            record = (ref, alt, "Amb;LowCov", 1, "0/1")
+        elif pos == PILON_INDEL:
+            counts[bases.index(ref)] = depth
+            record = (ref, ref + "T", "PASS", 2, "1/1")
+        else:
+            counts[bases.index(ref)] = depth
+            record = (ref, ".", "PASS", 0, "0/0")
+
+        ref_allele, alt_allele, filt, ac, gt = record
+        dp = sum(counts)
+        lines.append(
+            "\t".join([
+                PILON_CHROM, str(pos), ".", ref_allele, alt_allele, "60", filt,
+                _pilon_info(dp, counts, ac), "GT", gt,
+            ])
+        )
+
+    plain = session_tmpdir / "pilon.vcf"
+    plain.write_text("\n".join(header + lines) + "\n")
+
+    vcf_path = session_tmpdir / "pilon.vcf.gz"
+    for cmd in (
+        ["bcftools", "view", "-O", "z", "-o", str(vcf_path), str(plain)],
+        ["bcftools", "index", str(vcf_path)],
+    ):
+        rc = subprocess.run(cmd, capture_output=True)
+        if rc.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} failed: {rc.stderr.decode()}")
+
+    return vcf_path
+
+
+@pytest.fixture(scope="session")
+def pilon_swp(session_tmpdir) -> Path:
+    """
+    Prepare file matching `pilon_vcf`: the whole contig is unique to the
+    target, and PILON_REFVAR is a SNP between references.
+    """
+    swp_path = session_tmpdir / "pilon.prepare.swp"
+    gaps = pd.DataFrame({"end": [-1]}, index=pd.Index([1], name="start"))
+    snps = pd.DataFrame({"pos": [PILON_REFVAR]})
+
+    joblib.dump({"chrom": [PILON_CHROM], "gaps": gaps, "snps": snps}, swp_path, compress=3)
+
+    return swp_path
+
+
+@pytest.fixture(scope="session")
+def pilon_filter_output(session_tmpdir, pilon_vcf, pilon_swp) -> Path:
+    """
+    Output folder of `cleansweep filter --method fast` run once on `pilon_vcf`,
+    shared by the tests that read its outputs.
+    """
+    outdir = session_tmpdir / "pilon_filter"
+    rc = subprocess.run(
+        [
+            "cleansweep", "filter", str(pilon_vcf), str(pilon_swp), str(outdir),
+            "--method", "fast", "-dp", "5", "-a", "5", "-r", "0", "-s", "7", "-V", "0",
+        ],
+        capture_output=True,
+    )
+    if rc.returncode != 0:
+        raise RuntimeError(f"cleansweep filter failed: {rc.stderr.decode()}")
+
+    return outdir

@@ -1,6 +1,7 @@
 """Integration tests for `cleansweep collection` CLI — FASTA output."""
 import subprocess
-from pathlib import Path
+
+from cleansweep.collection import sample_name
 
 
 def _fasta_names(fasta_path):
@@ -37,7 +38,7 @@ class TestCollectionCLI:
 
     def test_output_contains_both_samples(self, synthetic_collection_vcfs, tmp_path):
         vcf_a, vcf_b = synthetic_collection_vcfs
-        name_a, name_b = Path(vcf_a).stem, Path(vcf_b).stem
+        name_a, name_b = sample_name(vcf_a), sample_name(vcf_b)
         output = tmp_path / "out3.fasta"
         cmd = [
             "cleansweep", "collection",
@@ -58,7 +59,7 @@ class TestCollectionExcludeCLI:
         self, synthetic_collection_vcfs_with_outlier, tmp_path
     ):
         vcf_a, vcf_b, vcf_c = synthetic_collection_vcfs_with_outlier
-        name_a, name_b, name_c = (Path(v).stem for v in (vcf_a, vcf_b, vcf_c))
+        name_a, name_b, name_c = (sample_name(v) for v in (vcf_a, vcf_b, vcf_c))
         output = tmp_path / "exclude.fasta"
         cmd = [
             "cleansweep", "collection",
@@ -78,7 +79,7 @@ class TestCollectionExcludeCLI:
         self, synthetic_collection_vcfs_with_outlier, tmp_path
     ):
         vcf_a, vcf_b, vcf_c = synthetic_collection_vcfs_with_outlier
-        expected = {Path(v).stem for v in (vcf_a, vcf_b, vcf_c)}
+        expected = {sample_name(v) for v in (vcf_a, vcf_b, vcf_c)}
         output = tmp_path / "noexclude.fasta"
         cmd = [
             "cleansweep", "collection",
@@ -95,7 +96,7 @@ class TestCollectionExcludeCLI:
         self, synthetic_collection_vcfs_with_outlier, tmp_path
     ):
         vcf_a, vcf_b, vcf_c = synthetic_collection_vcfs_with_outlier
-        name_c = Path(vcf_c).stem
+        name_c = sample_name(vcf_c)
         exclude_log = tmp_path / "excluded.txt"
         cmd = [
             "cleansweep", "collection",
@@ -309,7 +310,7 @@ class TestCollectionReferenceOutliers:
         tmp_path,
     ):
         vcf_a, vcf_b, vcf_c = synthetic_collection_vcfs_with_outlier
-        name_a, name_b, name_c = (Path(v).stem for v in (vcf_a, vcf_b, vcf_c))
+        name_a, name_b, name_c = (sample_name(v) for v in (vcf_a, vcf_b, vcf_c))
         exclude_log = tmp_path / "excluded.txt"
         cmd = [
             "cleansweep", "collection",
@@ -334,7 +335,7 @@ class TestCollectionReferenceOutliers:
         tmp_path,
     ):
         vcfs = synthetic_collection_vcfs_with_outlier
-        expected = {Path(v).stem for v in vcfs}
+        expected = {sample_name(v) for v in vcfs}
         output = tmp_path / "keep.fasta"
         cmd = [
             "cleansweep", "collection",
@@ -461,3 +462,34 @@ class TestCollectionOnRealFilterOutput:
         output = self._run(filtered_vcfs, tmp_path / "lowcov.fasta", filtered_reference)
         for seq in _fasta_records(output).values():
             assert "N" in seq
+
+
+class TestSampleNamesCLI:
+    """Samples are named after their VCF file names, so these must be unique."""
+
+    def test_links_named_after_samples(self, pilon_filter_output, tmp_path):
+        links = []
+        for sample in ("sampleA", "sampleB"):
+            link = tmp_path / f"{sample}.vcf"
+            link.symlink_to(pilon_filter_output / "cleansweep.variants.vcf")
+            links.append(str(link))
+        output = tmp_path / "out.fasta"
+        rc = subprocess.run(
+            ["cleansweep", "collection", *links, "--output", str(output)], capture_output=True
+        )
+        assert rc.returncode == 0, rc.stderr.decode()
+        assert _fasta_names(output) == ["sampleA", "sampleB"]
+
+    def test_same_file_names_fail(self, pilon_filter_output, tmp_path):
+        vcfs = []
+        for sample in ("sampleA", "sampleB"):
+            (tmp_path / sample).mkdir()
+            vcf = tmp_path / sample / "cleansweep.variants.vcf"
+            vcf.symlink_to(pilon_filter_output / "cleansweep.variants.vcf")
+            vcfs.append(str(vcf))
+        rc = subprocess.run(
+            ["cleansweep", "collection", *vcfs, "--output", str(tmp_path / "out.fasta")],
+            capture_output=True, text=True,
+        )
+        assert rc.returncode != 0
+        assert "same name" in rc.stderr

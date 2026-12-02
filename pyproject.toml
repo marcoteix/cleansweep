@@ -7,14 +7,55 @@ name = "cleansweep"
 authors = [{name = "Marco Teixeira", email = "mcarvalh@broadinstitute.org"}]
 readme = "README.md"
 license = {file = "LICENSE"}
-classifiers = ["License :: OSI Approved :: MIT License"]
+requires-python = ">=3.10"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dynamic = ["version", "description"]
+# bcftools, MUMmer (nucmer, show-coords, show-snps), BWA and samtools are also needed.
+# They are not Python packages: install them with conda or your system package manager.
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    # pymc 5.24 removed pm.MutableData, which CleanSweep uses
+    "pymc >=5.12,<5.24",
+    # pymc 5.x does not work with arviz 1.x, but does not say so itself
+    "arviz <1",
+    "pytensor",
+    "biopython",
+    "joblib",
+    "matplotlib",
+    "seaborn",
+    "typing_extensions",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-timeout",
+    "pytest-cov",
+    "pysam",
+]
+docs = [
+    "sphinx >=7",
+    "sphinx-rtd-theme",
+]
 
 [project.scripts]
 cleansweep = "cleansweep.main:main"
 
 [project.urls]
 Home = "https://github.com/marcoteix/cleansweep"
+Documentation = "https://marcoteix.github.io/cleansweep"
+
+[tool.flit.sdist]
+include = ["tests/*.py", "docs/"]
+exclude = ["docs/_build/", "**/.DS_Store"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
