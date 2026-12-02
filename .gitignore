@@ -1,5 +1,6 @@
 sandbox/
 prompts/
+.claude/
 
 # Development tests
 tests.deprecated/
