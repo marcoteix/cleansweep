@@ -50,7 +50,8 @@ test:
     - cleansweep --version
     - bcftools --version
     - nucmer --version
-    - bwa 2>&1 | grep Version
+    # bwa has no --version option and exits with code 1 when run without arguments
+    - (bwa 2>&1 || true) | grep Version
     - samtools --version
 
 about:

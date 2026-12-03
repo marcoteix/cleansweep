@@ -19,9 +19,11 @@ COPY --chown=$MAMBA_USER:$MAMBA_USER LICENSE /tmp/cleansweep
 COPY --chown=$MAMBA_USER:$MAMBA_USER README.md /tmp/cleansweep
 
 
-# Setup environment. BWA and samtools are needed by `cleansweep align`.
+# Setup environment. BWA and samtools are needed by `cleansweep align`, and
+# setuptools by pytensor (it is missing from requirements.txt). The setuptools
+# version matches environment-ci.yml.
 RUN micromamba install -y -n base -f /tmp/requirements.txt && \
-    micromamba install -y -n base -c conda-forge -c bioconda bwa=0.7.19 samtools=1.21 && \
+    micromamba install -y -n base -c conda-forge -c bioconda bwa=0.7.19 samtools=1.21 setuptools=80.1.0 && \
     micromamba clean --all --yes;
 
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
@@ -34,10 +36,12 @@ RUN python3 -m pip install flit;
 # Install CleanSweep. The conda environment above already provides its dependencies.
 RUN pip install --no-deps /tmp/cleansweep
 
-# Check that CleanSweep and the external tools work
+# Check that CleanSweep and the external tools work. bwa has no --version
+# option: without arguments it prints its version and exits with code 1, so
+# only the version line is checked.
 RUN cleansweep --version && \
     bcftools --version && \
     nucmer --version && \
     show-coords -h > /dev/null 2>&1 && \
     samtools --version && \
-    (bwa 2>&1 | grep -q Version)
+    (bwa 2>&1 || true) | grep Version
