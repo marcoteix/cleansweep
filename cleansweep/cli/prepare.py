@@ -1,3 +1,4 @@
+"""The ``cleansweep prepare`` subcommand."""
 import argparse
 import logging
 from pathlib import Path
@@ -11,12 +12,21 @@ class PrepareCmd(Subcommand):
     """Prepares a reference for alignment by masking regions in background strains that align
     to the strain of interest.
 
-    Uses nucmer alignment delta files as input and outputs a set of concatenated masked reference
-    sequences.
+    Aligns each background genome to the target genome with nucmer, removes the
+    regions they share, and writes the target genome followed by the masked
+    background genomes (cleansweep.reference.fa), plus a file used by
+    cleansweep filter (cleansweep.prepare.swp).
     """
 
     def add_arguments(self, parser: argparse.ArgumentParser):
-        
+        """Add the ``cleansweep prepare`` options to a parser.
+
+        Parameters
+        ----------
+        parser : argparse.ArgumentParser
+            Parser of the ``prepare`` subcommand.
+        """
+
         parser.add_argument("reference", type=str, help="Reference FASTA file (of the strain of interest) if \
 --file is not provided or the name of the strain of interest if --file is otherwise set.")
         parser.add_argument("--background", "-b", type=str, nargs="*", help="Reference FASTAs for the background \
@@ -32,7 +42,7 @@ CleanSweep will look for files with a name matching the pattern [strain].fa, wit
 strains detected by StrainGST in this sample. Make sure there is only one file per strain matching this pattern \
 in the directory. Ignored if --file is not provided.")
         parser.add_argument("--tmp", "-t", type=str, required=False, help="Writes temporary files to this \
-directory. If not set, writes to the same directory as the output file.")
+directory. If not set, writes to a folder named tmp in the output directory.")
         parser.add_argument("--keep-tmp", "-k", action="store_true", help="If set, keeps temporary files.")
         parser.add_argument("--verbosity", "-V", type=int, choices = [0, 1, 2, 3, 4], help = "Logging verbosity. \
 Ranges from 0 (errors) to 4 (debug). Defaults to %(default)s.", default=1)
@@ -42,8 +52,8 @@ Ranges from 0 (errors) to 4 (debug). Defaults to %(default)s.", default=1)
 identity. Must be between 0 and 1. Default is %(default)f.", default=0.95)
         nucmer_grp.add_argument("--min-length", "-ml", type=int, help="Masks alignments of at least this length. \
 Default is %(default)d.", default=150)
-        
-          
+
+
     def run(
         self,
         reference: Union[File, str],
@@ -58,7 +68,44 @@ Default is %(default)d.", default=150)
         verbosity: int = 1,
         **kwargs
     ):
-                
+        """Run ``cleansweep prepare``.
+
+        Writes ``cleansweep.reference.fa``, ``cleansweep.prepare.swp`` and
+        ``cleansweep.prepare.log`` to the output folder (see
+        :meth:`cleansweep.nucmer.NucmerAlignment.prepare`).
+
+        Parameters
+        ----------
+        reference : File or str
+            FASTA file of the target strain, or its StrainGST name if ``file``
+            is given.
+        background : list of File or None
+            FASTA files of the background strains. Ignored if ``file`` is given.
+        output : File
+            Output folder. Its parent folder must exist.
+        file : list of File or None
+            StrainGST reports used to find the FASTA files (see
+            :class:`cleansweep.io.StrainGSTParser`).
+        database : Directory or None
+            Folder with the StrainGST reference FASTA files. Required with
+            ``file``.
+        tmp : Directory or None
+            Folder for temporary files. Defaults to ``<output>/tmp``.
+        keep_tmp : bool
+            If True, keeps the temporary files.
+        min_identity : float
+            Minimum alignment identity (0 to 1) for a region to count as shared.
+        min_length : int
+            Minimum alignment length for a region to count as shared.
+        verbosity : int, optional
+            Logging level, from 0 (errors only) to 4 (debug). Defaults to 1.
+
+        Raises
+        ------
+        ValueError
+            If ``file`` is given without ``database``.
+        """
+
         outdir = Path(output)
         outdir.mkdir(parents=False, exist_ok=True)
 
@@ -69,7 +116,7 @@ Default is %(default)d.", default=150)
             encoding = "utf-8",
             level = (4-verbosity) * 10
         )
-        
+
         # Check if a file was provided
         if not file is None:
 
@@ -101,5 +148,3 @@ Default is %(default)d.", default=150)
             tmp_dir = tmp,
             keep_tmp = keep_tmp
         )
-        
-        

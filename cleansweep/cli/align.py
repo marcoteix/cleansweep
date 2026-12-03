@@ -1,27 +1,35 @@
+"""The ``cleansweep align`` subcommand."""
 import argparse
-import logging
-from pathlib import Path
-from typing import List, Union
 from cleansweep.cli.commands import Subcommand
-from cleansweep.typing import File, Directory
+from cleansweep.typing import File
 from cleansweep.align import BwaMem
+from typing import List
 
 class AlignCommand(Subcommand):
-    """Aligns plate swipe reads to a reference with BWA MEM.
+    """Aligns plate sweep reads to a reference with BWA MEM.
+
+    Writes a sorted and indexed BAM file without unmapped reads.
     """
 
     def add_arguments(self, parser: argparse.ArgumentParser):
-        
+        """Add the ``cleansweep align`` options to a parser.
+
+        Parameters
+        ----------
+        parser : argparse.ArgumentParser
+            Parser of the ``align`` subcommand.
+        """
+
         parser.add_argument(
             "reads", type=str, nargs="+",
-            help = "Plate swipe reads FASTQ file(s)."
+            help = "Plate sweep reads FASTQ file(s)."
         )
         parser.add_argument(
             "--reference", "-r", type=str, required=True,
             help = "Reference FASTA from CleanSweep prepare."
         )
         parser.add_argument(
-            "--output", "-o", type=str, required=True, default="alignment.bam",
+            "--output", "-o", type=str, default="alignment.bam",
             help = "Output file name. Defaults to %(default)s."
         )
 
@@ -36,17 +44,33 @@ is %(default)d."
             "--threads", "-t", type=int, default=1,
             help="Number of threads. Default is %(default)d."
         )
-        
+
     def run(
         self,
-        reads: File,
+        reads: List[File],
         reference: File,
         output: File = "alignment.bam",
-        strictness: float = 4,
+        strictness: int = 6,
         threads: int = 1,
         **kwargs
     ):
-                
+        """Run ``cleansweep align``.
+
+        Parameters
+        ----------
+        reads : list of File
+            FASTQ files (one for single-end reads, two for paired-end reads).
+        reference : File
+            Reference FASTA file from ``cleansweep prepare``.
+        output : File, optional
+            Output BAM file. Defaults to ``alignment.bam``.
+        strictness : int, optional
+            Factor applied to the BWA MEM penalties (see
+            :class:`cleansweep.align.BwaMem`). Defaults to 6.
+        threads : int, optional
+            Number of BWA MEM threads. Defaults to 1.
+        """
+
         bwa_mem = BwaMem(
             threads = threads,
             strictness = strictness
@@ -55,7 +79,5 @@ is %(default)d."
         bwa_mem.align(
             reads = reads,
             reference = reference,
-            output = output 
+            output = output
         )
-        
-        

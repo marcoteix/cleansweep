@@ -2,165 +2,69 @@
 
 [![Tests](https://img.shields.io/github/actions/workflow/status/marcoteix/cleansweep/tests.yml?branch=main&label=tests)](https://github.com/marcoteix/cleansweep/actions/workflows/tests.yml)
 [![Coverage](https://img.shields.io/codecov/c/github/marcoteix/cleansweep?label=coverage)](https://codecov.io/gh/marcoteix/cleansweep)
+[![Docs](https://img.shields.io/github/actions/workflow/status/marcoteix/cleansweep/docs.yml?branch=main&label=docs)](https://marcoteix.github.io/cleansweep)
 
-Finds strain-specific single nucleotide variants from plate swipe data.
+CleanSweep finds the single nucleotide variants of one bacterial strain using sequencing data from a **plate sweep**: a sample that contains several strains, such as all the colonies scraped from a culture plate.
 
-CleanSweep leverages allele coverage depths to call strain-specific single-nucleotide variants from short-read plate swipe data. It calls variants along the entire genome of target strains. Thus, CleanSweep allows genetic distances to be estimated using a common reference across samples.
+When reads from several strains are aligned to one reference, a variant caller reports the variants of all the strains together. CleanSweep keeps the variants of the strain you are interested in (the *target strain*) and removes those of the other strains. It relies on a simple idea: all the alleles of the target strain should be covered by a similar number of reads.
 
-CleanSweep uses the idea that alleles in a target strain should have similar depths of coverage. Firstly, it constructs a reference sequence representing target and background genomes. Secondly, plate sweep reads are aligned to this reference and variants are called. Lastly, CleanSweep filters the resulting single nucleotide variants, keeping those occurring in the target strain.
+CleanSweep reports every position of the target genome, so results from many samples share the same reference and can be compared directly. It can also combine them into a multiple sequence alignment.
 
-## Usage
+**Documentation: <https://marcoteix.github.io/cleansweep>**
 
-### Input data
+## Installation
 
-Before calling variants with CleanSweep, we need to detect strains in the plate swipe. We recommend using StrainGE, although any other strain-detection tool should also work. To run CleanSweep, we will need:
+With [Bioconda](https://bioconda.github.io) (includes all the required programs, plus Pilon):
 
-- FASTQ files with plate swipe reads for alignment.
-- A set of reference sequences (FASTA), one for each strain detected in the plate swipe.
-
-CleanSweep can only call variants for one strain at a time, so one of the detected strains should be our target strain.
-
-### Preparing a reference for alignment
-
-Prepare a reference for alignment and a ``.swp`` file we will be using later with ``cleansweep prepare``:
-```
-cleansweep prepare \
-    target_strain.fa \
-    --background other_strain_1.fa other_strain_2.fa other_strain_3.fa \
-    --output output/directory/ \
-    --min-identity 0.95 \
-    --min-length 150
+```bash
+conda create -n cleansweep -c conda-forge -c bioconda cleansweep pilon
+conda activate cleansweep
 ```
 
-We recommend setting the ``--min-length`` option to the insert size.
+From source, with the required programs (bcftools, MUMmer, BWA, samtools) installed by conda:
 
-We should now have two files in the output directory: one named ``cleansweep.prepare.swp`` and a FASTA file named ``cleansweep.reference.fa``.
-
-### Aligning plate swipe reads
-
-Next, we can align the plate swipe reads to the FASTA created by CleanSweep prepare with BWA. This alignment should be strict, so we use high mismatch, clip, open, and extend penalties. For convenience, we offer a ``cleansweep align`` command that wraps BWA MEM.
-
-```
-cleansweep align \
-    reads1.fq \
-    reads2.fq \
-    --reference cleansweep.reference.fa \
-    --output cleansweep.alignment.bam
+```bash
+git clone https://github.com/marcoteix/cleansweep.git
+cd cleansweep
+conda create -n cleansweep -c conda-forge -c bioconda python=3.12 bcftools mummer4 bwa samtools pilon
+conda activate cleansweep
+pip install .
 ```
 
-### Calling variants with Pilon
+With Docker (Pilon not included):
 
-We can now call variants with Pilon, setting the ``--fix bases``, ``--nostrays`` and ``-duplicates`` options.
-
-```
-pilon \
-    --genome cleansweep.reference.fa \
-    --frags cleansweep.alignment.bam \
-    --output samplename \
-    --outdir pilon \
-    --changes \
-    --vcf \
-    --fix bases \
-    --nostrays \
-    --duplicates
-
-bcftools view \
-    pilon/samplename.vcf \
-    -o pilon/samplename.vcf.gz \
-    -O z
-
-bcftools index pilon/samplename.vcf.gz
+```bash
+docker pull marcoteix/cleansweep:v1.0.0
 ```
 
-### Filtering SNVs with CleanSweep
+See the [installation guide](https://marcoteix.github.io/cleansweep/installation.html) for details.
 
-Many of the variants called by Pilon are ambiguous, as there likely are multiple strains in your plate swipe. We will use the CleanSweep ``filter`` command to figure out which of the SNVs detected by Pilon are trully present in the target strain.
+## Quick start
 
-```
-cleansweep filter \
-    pilon/samplename.vcf.gz \
-    cleansweep.prepare.swp \
-    cleansweep \
-    --min-depth 10 \
-    --min-alt-bc 10 \
-    --min-ref-bc 20 \
-    --downsample 200 \
-    --max-overdispersion 0.7 \
-    --overdispersion-bias 1 \
-    --n-coverage-sites 100000 \
-    --seed 23 \
-    --n-chains 5 \
-    --n-draws 100000 \
-    --n-burnin 1000 \
-    --threads 5 \
-    --verbosity 4
-```
+You need the reads of the plate sweep, the genome of the target strain, and the genomes of the other strains in the sample (for example, from [StrainGE](https://strainge.readthedocs.io)).
 
-This command will create four files in ``./cleansweep``:
-- **cleansweep.variants.vcf** contains the filtering results as a VCF file. 
-- **cleansweep.filter.swp** is a binary file containing information about the filtering process.
-- **cleansweep.posterior.swp** is a binary file containing the results from the MCMC sampling within the ``cleansweep filter`` command.
-- **cleansweep.filter.log** is a log file.
+```bash
+# 1. Build a reference with the target and background genomes
+cleansweep prepare target.fa --background other1.fa other2.fa --output prepare
 
-SNVs trully present in the target strain will have a value of ``PASS`` in the ``FILTER`` field in ``cleansweep.variants.vcf``.
+# 2. Align the reads
+cleansweep align reads_1.fq.gz reads_2.fq.gz --reference prepare/cleansweep.reference.fa --output alignment.bam
 
+# 3. Call variants with Pilon, then compress and index the VCF
+pilon --genome prepare/cleansweep.reference.fa --frags alignment.bam --output sample --outdir pilon \
+    --changes --vcf --fix bases --nostrays --duplicates
+bcftools view pilon/sample.vcf -O z -o pilon/sample.vcf.gz
+bcftools index pilon/sample.vcf.gz
 
-### Further filtering for a collection of samples
+# 4. Keep the variants of the target strain
+cleansweep filter pilon/sample.vcf.gz prepare/cleansweep.prepare.swp filter
 
-If you have run `cleansweep filter` on multiple plate swipes targeting the same strain, you can build a multiple sequence alignment (MSA) in FASTA format with `cleansweep collection`. This step converts each per-sample VCF to a nucleotide sequence, detects samples that are unexpectedly dissimilar from all others — likely indicating insufficient filtering by `cleansweep filter` — and either removes their sample-private SNPs or excludes them from the MSA entirely.
-
-```
-cleansweep collection \
-    sample1/cleansweep.variants.vcf.gz \
-    sample2/cleansweep.variants.vcf.gz \
-    sample3/cleansweep.variants.vcf.gz \
-    --output collection.fasta \
-    --reference cleansweep.reference.fa \
-    --alpha 10 \
-    --min-coverage 10
+# 5. Summarize the results
+cleansweep inspect filter/cleansweep.variants.vcf inspect --cleansweep filter/cleansweep.filter.swp --how all
 ```
 
-**Pass `--reference` for large collections.** Given the reference FASTA used for variant calling (the `cleansweep.reference.fa` written by `cleansweep prepare`), CleanSweep reads only the variant and low-coverage records from each VCF and patches them into a copy of the reference, instead of walking every record of every VCF. Every stage then scales with the number of variant sites rather than with the genome length, which is what makes hundreds of samples practical — around 90x faster on a whole-site VCF, with identical output.
+Variants of the target strain have `PASS` in the `FILTER` column of `filter/cleansweep.variants.vcf`. To combine many samples into an alignment, see `cleansweep collection` in the [user guide](https://marcoteix.github.io/cleansweep/user_guide.html).
 
-`--reference` is optional and accepts gzip-compressed FASTA. Without it, each VCF is converted to a full-length sequence and positions with no record at all are left as `N`. With it, the alignment spans the whole reference and positions with no record take the reference base — this is the intended behaviour, but it means the two modes differ for VCFs that do not contain every site (as produced by `cleansweep filter --variants`). For the default whole-site VCFs written by `cleansweep filter`, both modes give the same alignment.
+## License
 
-**How the outlier filter works:**
-
-1. Each per-sample VCF is converted to a nucleotide sequence. Positions with coverage below `--min-coverage` are encoded as `N`, as are indels and multi-allelic sites.
-2. For each sample, CleanSweep computes the maximum ANI to any other sample in the dataset, producing one value per sample. ANI is always taken over the full alignment length, so it does not depend on whether `--reference` was used.
-3. The median and interquartile range (IQR) of these per-sample maximum ANIs are computed.
-4. Any sample whose maximum ANI falls below `median - alpha × IQR` is flagged as a divergent outlier.
-5. By default, flagged samples are cleaned in place: their sample-private SNPs (positions differing from all other samples) are replaced with the per-site consensus base of the remaining samples.
-
-`--alpha` controls how aggressively outliers are detected. Larger values (default: 10) are more permissive and only flag extreme outliers; smaller values flag more samples.
-
-**Excluding outlier samples instead of cleaning them**
-
-Use `--exclude` to remove flagged samples from the MSA entirely rather than cleaning them:
-
-```
-cleansweep collection \
-    sample1/cleansweep.variants.vcf.gz \
-    sample2/cleansweep.variants.vcf.gz \
-    sample3/cleansweep.variants.vcf.gz \
-    --output collection.fasta \
-    --alpha 10 \
-    --exclude
-```
-
-When `--exclude` is set, flagged samples are dropped from the output FASTA. Samples that are not flagged are unaffected.
-
-To record which samples were excluded, pass a file path to `--exclude-log`:
-
-```
-cleansweep collection \
-    sample1/cleansweep.variants.vcf.gz \
-    sample2/cleansweep.variants.vcf.gz \
-    sample3/cleansweep.variants.vcf.gz \
-    --output collection.fasta \
-    --alpha 10 \
-    --exclude \
-    --exclude-log excluded_samples.txt
-```
-
-CleanSweep will write the sample IDs of excluded samples to `excluded_samples.txt`, one per line. `--exclude-log` requires `--exclude` to be set.
+MIT. See [LICENSE](LICENSE).

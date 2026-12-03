@@ -1,3 +1,4 @@
+"""Entry point of the ``cleansweep`` command-line tool."""
 from cleansweep.cli.filter import FilterCmd
 from cleansweep.cli.prepare import PrepareCmd
 from cleansweep.cli.inspect import InspectCmd
@@ -9,6 +10,13 @@ import argparse
 from copy import deepcopy
 
 def main():
+    """Parse the command line and run the requested CleanSweep subcommand.
+
+    Builds an :mod:`argparse` parser with one subparser per subcommand
+    (``prepare``, ``align``, ``filter``, ``inspect`` and ``collection``), then
+    calls the ``run`` method of the chosen subcommand with the parsed options as
+    keyword arguments. Exits with an error message if no subcommand is given.
+    """
     parser = argparse.ArgumentParser("CleanSweep")
 
     parser.add_argument(
@@ -24,7 +32,12 @@ def main():
     collection_cmd = CollectionCmd()
     align_cmd = AlignCommand()
 
-    subparsers = parser.add_subparsers()
+    # A subcommand is required: without one there is nothing to run
+    subparsers = parser.add_subparsers(
+        dest = "command",
+        metavar = "command",
+        required = True
+    )
 
     for name, cmd in zip(
         [

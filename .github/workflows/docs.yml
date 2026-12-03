@@ -1,0 +1,112 @@
+name: Docs
+
+# Builds the documentation on every push and pull request. Pushes to main or
+# docs publish both branches to GitHub Pages, as one site:
+#   https://marcoteix.github.io/cleansweep/      main
+#   https://marcoteix.github.io/cleansweep/dev/  docs branch
+# A repository has a single GitHub Pages site and every deployment replaces
+# it, so each deployment rebuilds both branches.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build documentation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CleanSweep and Sphinx
+        run: pip install ".[docs]"
+
+      - name: Build HTML
+        # Warnings (e.g. broken references) fail the build
+        run: sphinx-build -W --keep-going -b html docs docs/_build/html
+
+  publish:
+    name: Publish to GitHub Pages
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/docs')
+    needs: build
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: src/main
+
+      - name: Check whether the docs branch exists
+        # The docs branch may be deleted once it is merged into main
+        id: docs-branch
+        run: |
+          if git -C src/main ls-remote --exit-code --heads origin docs > /dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout the docs branch
+        if: steps.docs-branch.outputs.exists == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: docs
+          path: src/docs
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the site
+        # Builds each branch in its own Python environment. Newer versions
+        # install Sphinx with the "docs" extra of pyproject.toml, older ones
+        # with docs/requirements.txt.
+        run: |
+          build() {  # build <source folder> <output folder>
+            python -m venv "$1.venv"
+            "$1.venv/bin/pip" install --quiet "$1[docs]"
+            if [ -f "$1/docs/requirements.txt" ]; then
+              "$1.venv/bin/pip" install --quiet -r "$1/docs/requirements.txt"
+            fi
+            "$1.venv/bin/sphinx-build" -b html "$1/docs" "$2"
+          }
+
+          build src/main site
+          if [ -d src/docs ]; then
+            build src/docs site/dev
+          fi
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

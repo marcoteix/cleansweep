@@ -1,3 +1,4 @@
+"""Summary statistics of CleanSweep results (``cleansweep inspect``)."""
 from dataclasses import dataclass
 from cleansweep.filter import VCFFilter
 from cleansweep.typing import File
@@ -7,12 +8,35 @@ from scipy import stats as sps
 
 @dataclass
 class Inspector:
+    """Summarises the output of ``cleansweep filter``.
+
+    Combines statistics about the output VCF with the parameters estimated by
+    the filter (read from ``cleansweep.filter.swp``) into a nested dictionary,
+    which ``cleansweep inspect`` writes as a JSON file.
+    """
 
     def vcf_stats(
         self,
-        vcf = pd.DataFrame
+        vcf: pd.DataFrame
     ) -> dict:
-        
+        """Compute statistics about the records of a CleanSweep VCF.
+
+        Parameters
+        ----------
+        vcf : pandas.DataFrame
+            Records of a VCF written by ``cleansweep filter``, as returned by
+            :meth:`cleansweep.vcf.VCF.read` (with ``depth``, ``ref_bc``,
+            ``alt_bc`` and ``p_alt`` columns).
+
+        Returns
+        -------
+        dict
+            Number of records, number of records per FILTER value, summary
+            statistics (count, mean, standard deviation, quartiles) of the depth
+            and allele depths of passing (``PASS``) and excluded records, and
+            summary statistics of the CleanSweep score (``CSP``).
+        """
+
         stats = {}
 
         # Number of variants
@@ -26,8 +50,8 @@ class Inspector:
         ] = vcf["filter"] \
             .value_counts() \
             .to_dict()
-        
-        passing = vcf[ 
+
+        passing = vcf[
             vcf["filter"].eq("PASS")
         ]
 
@@ -39,7 +63,7 @@ class Inspector:
             "Alternate allele depth": passing.alt_bc.describe().to_dict()
         }
 
-        failing = vcf[ 
+        failing = vcf[
             vcf["filter"].ne("PASS")
         ]
 
@@ -49,18 +73,34 @@ class Inspector:
             "Depth of coverage (pileups)": failing.depth.describe().to_dict(),
             "Reference allele depth": failing.ref_bc.describe().to_dict(),
             "Alternate allele depth": failing.alt_bc.describe().to_dict()
-        }        
+        }
 
-        stats[ 
+        stats[
             "Statistics about the estimated probability of each variant:"
         ] = vcf.p_alt.describe().to_dict()
 
         return stats
-    
+
     def cleansweep_info(
         self,
         cleansweep: VCFFilter
     ) -> dict:
+        """Describe the parameters estimated by a fitted CleanSweep filter.
+
+        Parameters
+        ----------
+        cleansweep : cleansweep.filter.VCFFilter
+            Fitted filter, as saved by ``cleansweep filter``.
+
+        Returns
+        -------
+        dict
+            Fitting method, random seed, estimated depth of coverage of the
+            target strain, and the parameters of the Negative Binomial
+            distribution of that depth (``r``, ``p``, mean, standard deviation,
+            2.5th and 97.5th percentiles). For the ``mixture`` method, also the
+            posterior means of the model parameters and the MCMC options.
+        """
 
         attrs = {
             "Fitting method": cleansweep.method,
@@ -102,12 +142,27 @@ class Inspector:
         }
 
         return attrs
-    
+
     def report(
         self,
-        vcf: pd.DataFrame, 
+        vcf: pd.DataFrame,
         cleansweep: File
     ) -> dict:
+        """Build the full report of a CleanSweep run.
+
+        Parameters
+        ----------
+        vcf : pandas.DataFrame
+            Records of the VCF written by ``cleansweep filter``.
+        cleansweep : File
+            ``cleansweep.filter.swp`` file written by ``cleansweep filter``.
+
+        Returns
+        -------
+        dict
+            ``{"VCF statistics": ..., "CleanSweep filter information": ...}``,
+            from :meth:`vcf_stats` and :meth:`cleansweep_info`.
+        """
 
         cleansweep_filter = self.load_filter(cleansweep)
         return {
@@ -120,6 +175,18 @@ class Inspector:
         self,
         file: File
     ) -> VCFFilter:
+        """Load a filter saved by ``cleansweep filter``.
+
+        Parameters
+        ----------
+        file : File
+            ``cleansweep.filter.swp`` file.
+
+        Returns
+        -------
+        cleansweep.filter.VCFFilter
+            The fitted filter.
+        """
 
         return joblib.load(
             file

@@ -1,28 +1,64 @@
+"""The ``cleansweep filter`` subcommand."""
 import argparse
 from pathlib import Path
-from typing import Iterable, Literal, Union
+from typing import Literal, Union
 import joblib
 from cleansweep.cli.commands import Subcommand
 from cleansweep.vcf import write_vcf, write_full_vcf, VCF
 from cleansweep.filter import VCFFilter
 from cleansweep.typing import File, Directory
-from cleansweep.__version__ import __version__
 import logging
 
-class FilterCmd(Subcommand):
-    """Filters variants in a query strain, called with plate swipe data.
+def overdispersion_limit(value: str) -> float:
+    """Parse and check the value of ``--max-overdispersion``.
 
-    Reads an output VCF file from Pilon and discards false positive variants
-    caused by background reads. Outputs a VCF file with the passing sites.
+    Parameters
+    ----------
+    value : str
+        Value given on the command line.
+
+    Returns
+    -------
+    float
+        The value, if it is between 0.5 and 1.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        If the value is not a number between 0.5 and 1.
+    """
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: '{value}'")
+
+    if not 0.5 <= number <= 1:
+        raise argparse.ArgumentTypeError(f"must be between 0.5 and 1, got {value}")
+
+    return number
+
+class FilterCmd(Subcommand):
+    """Filters the variants of a target strain, called by Pilon from plate sweep data.
+
+    Reads a Pilon VCF file and flags false positive variants caused by reads
+    from other (background) strains. Writes a VCF file in which the variants of
+    the target strain have PASS in the FILTER column.
     """
 
     def add_arguments(self, parser: argparse.ArgumentParser):
+        """Add the ``cleansweep filter`` options to a parser.
+
+        Parameters
+        ----------
+        parser : argparse.ArgumentParser
+            Parser of the ``filter`` subcommand.
+        """
 
         io_grp = parser.add_argument_group(
             "Input/Output",
             "Input and output options."
         )
-        
+
         io_grp.add_argument("input", type=str, help="Input Pilon VCF file.")
         io_grp.add_argument("prepare", type=str, help="Output .swp file from CleanSweep prepare \
 (cleansweep.prepare.swp).")
@@ -37,8 +73,8 @@ Ranges from 0 (errors) to 4 (debug). Defaults to %(default)s.", default=1)
             "Parameters and options for the CleanSweep filter."
         )
 
-        params_grp.add_argument("--method", "-m", type=str, default="mcmc", 
-            choices=["fast", "mixture"], help="Method used to fit the CleanSweep filters. If \"fast\", " 
+        params_grp.add_argument("--method", "-m", type=str, default="mixture",
+            choices=["fast", "mixture"], help="Method used to fit the CleanSweep filters. If \"fast\", "
             "uses the maximum likelihood estimators based on the unique regions of the target strain "
             "for the distribution of depth of coverage. If \"mixture\", uses MCMC sampling to estimate "
             "these parameters, based on candidate variants in the VCF file. Defaults to %(default)s.")
@@ -50,15 +86,13 @@ coverage for the query strain.")
 allele base count for a variant to pass the CleanSweep filters. The default is 10.")
         params_grp.add_argument("--min-ref-bc", "-r", type=int, default=10, help="Variants with fewer than \
 this number of reference allele base counts pass the CleanSweep filters automatically.")
-        params_grp.add_argument("--downsample", "-d", type=float, default=500, help="Number of lines in the \
-Pilon output VCF file used to fit the CleanSweep filters. If a float, uses that proportion of lines. Defaults \
-to 500.") 
-        params_grp.add_argument("--max-overdispersion", "-v", type=float, default=0.1, help="Maximum \
-overdispersion for the depth of coverage of the query strain. This value is only used to detect variants \
-with low alternate allele base counts not reported by the variant caller. Increasing this overdispersion \
-will lead to more variants being called, with lower alternate allele base counts. This increases recall \
-but may lead to a decrease in precision. The actual overdispersion estimated by CleanSweep may be greater \
-than this value.")
+        params_grp.add_argument("--downsample", "-d", type=float, default=500, help="Number of candidate \
+variants used to fit the mixture model. Values up to 1 are a fraction of the candidate variants. Only used \
+with --method mixture. Defaults to %(default)s.")
+        params_grp.add_argument("--max-overdispersion", "-v", type=overdispersion_limit, default=0.7, help="Limits \
+the overdispersion of the depth of coverage of the query strain in the mixture model. The overdispersion, on a \
+0 to 1 scale, is kept between 1 - VALUE and VALUE, so values closer to 1 allow a wider range. Must be between \
+0.5 and 1. Only used with --method mixture. Defaults to %(default)s.")
         params_grp.add_argument("--overdispersion-bias", "-ob", type=float, help="Controls the overdispersion \
 prior for the query strain. More specifically, it is the value of the alpha and beta parameters of a Beta \
 distribution: greater values lead to an overdispersion closer to 0.5. Defaults to %(default)s.", default=1)
@@ -79,9 +113,9 @@ iterations. Defaults to 10000.")
 sampling iterations. Defaults to 1000.")
         mcmc_grp.add_argument("--threads", "-t", type=int, default=1, help="Number of threads used in \
 MCMC. Defaults to 1.")
-        mcmc_grp.add_argument("--engine", "-e", type=str, default="pymc", choices=["pymc", "numpyro", "nutpie"], 
+        mcmc_grp.add_argument("--engine", "-e", type=str, default="pymc", choices=["pymc", "numpyro", "nutpie"],
 help="pyMC backend used for NUTS sampling. Default is \"pymc\".")
-        
+
     def run(
         self,
         input: File,
@@ -105,7 +139,31 @@ help="pyMC backend used for NUTS sampling. Default is \"pymc\".")
         method: Literal["fast", "mixture"],
         **kwargs
     ):
-        
+        """Run ``cleansweep filter``.
+
+        Filters the first contig of the target strain (as listed in the prepare
+        file) and writes to the output folder:
+
+        - ``cleansweep.variants.vcf``: the filtered variants
+          (:func:`cleansweep.vcf.write_vcf` with ``--variants``, otherwise all
+          sites with :func:`cleansweep.vcf.write_full_vcf`);
+        - ``cleansweep.filter.swp``: the fitted :class:`cleansweep.filter.VCFFilter`;
+        - ``cleansweep.posterior.swp``: the MCMC samples (``mixture`` method only);
+        - ``cleansweep.filter.log``: the log file.
+
+        Parameters
+        ----------
+        input : File
+            Pilon VCF file, bgzip-compressed and indexed.
+        prepare : File
+            ``cleansweep.prepare.swp`` file from ``cleansweep prepare``.
+        output : Directory
+            Output folder. Its parent folder must exist.
+        **kwargs
+            The other options of :meth:`add_arguments`, passed on to
+            :meth:`cleansweep.filter.VCFFilter.fit`.
+        """
+
         outdir = Path(output)
         outdir.mkdir(parents=False, exist_ok=True)
 
@@ -132,15 +190,15 @@ help="pyMC backend used for NUTS sampling. Default is \"pymc\".")
 
         # Filter
 
-        logging.info(f"Filtering {str(input)}, contigs {', '.join(prepare_dict['chrom'])}...")
+        logging.info(f"Filtering {str(input)}, contig {prepare_dict['chrom'][0]}...")
 
         vcf_filter = VCFFilter(
             random_state = seed,
             method = method
         )
-        
+
         vcf_out = vcf_filter.fit(
-            vcf = input, 
+            vcf = input,
             gaps = prepare_dict["gaps"],
             query = prepare_dict["chrom"][0],
             nucmer_snps = prepare_dict["snps"],
@@ -163,7 +221,7 @@ help="pyMC backend used for NUTS sampling. Default is \"pymc\".")
         logging.debug(
             f'Writing filtered VCF to {str(outdir.joinpath("cleansweep.variants.vcf"))}...'
         )
-        
+
         if variants:
             write_vcf(
                 vcf = vcf_out,
@@ -180,10 +238,9 @@ help="pyMC backend used for NUTS sampling. Default is \"pymc\".")
                 chrom = prepare_dict['chrom'],
                 min_dp = min_depth
             )
-             
+
         # Save the filter and MCMC results
         vcf_filter.save(outdir.joinpath("cleansweep.filter.swp"))
         vcf_filter.save_samples(outdir.joinpath("cleansweep.posterior.swp"))
-        
+
         logging.info("Done!")
-        
