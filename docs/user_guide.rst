@@ -297,7 +297,8 @@ The genotype (``GT``) is ``1`` for ``PASS`` variants and ``0`` otherwise. The
    * - ``RD``
      - Number of reads with the reference allele.
    * - ``AD``
-     - Number of reads with the alternative allele.
+     - Number of reads with the reference and the alternative allele, in that
+       order (for example ``12,30``).
    * - ``PILON``
      - The ``FILTER`` value given by Pilon.
    * - ``BC``

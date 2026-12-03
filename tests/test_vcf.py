@@ -136,6 +136,14 @@ class TestFormatHeader:
         header = format_vcf_header(VCF(pilon_vcf).get_header(), add_filters=False)
         assert "ID=CSP" not in header
 
+    def test_header_types_follow_the_vcf_specification(self, pilon_vcf):
+        header = format_vcf_header(VCF(pilon_vcf).get_header())
+        # Pilon declares MQ and BQ as Integer
+        assert "##INFO=<ID=MQ,Number=1,Type=Float," in header
+        assert "##INFO=<ID=BQ,Number=1,Type=Float," in header
+        # AD has one value per allele
+        assert "##INFO=<ID=AD,Number=R,Type=Integer," in header
+
 
 class TestWriteVcf:
 
@@ -168,6 +176,18 @@ class TestWriteVcf:
         # The score is rounded, not truncated to an integer
         assert [[f for f in r[7].split(";") if f.startswith("CSP=")] for r in rows] == [
             ["CSP=2.718"], ["CSP=-0.4"], ["CSP=."],
+        ]
+        assert bcftools_warnings(out) == ""
+
+    def test_allele_depths(self, pilon_vcf, tmp_path):
+        """AD has the REF and ALT base counts, or "." if they are unknown."""
+        vcf = VCF(pilon_vcf).read(chrom=None).iloc[:3]
+        vcf = vcf.assign(alt=["T", "A,T", "G"], ref_bc=[12, 5, pd.NA], alt_bc=[30, 7, pd.NA])
+        out = tmp_path / "out.vcf"
+        write_vcf(vcf, out, VCF(pilon_vcf).get_header())
+
+        assert [[f for f in r[7].split(";") if f.startswith("AD=")] for r in records(out)] == [
+            ["AD=12,30"], ["AD=."], ["AD=."],
         ]
         assert bcftools_warnings(out) == ""
 

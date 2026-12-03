@@ -4,6 +4,8 @@ Tests for the filter pipeline.
 Tier 1 — unit tests (pure Python, no subprocess, no file I/O).
 Tier 2 — integration tests using synthetic fixtures from conftest.py.
 """
+import os
+import shutil
 import subprocess
 
 import numpy as np
@@ -197,6 +199,29 @@ class TestCoverageSampling:
         empty = pd.DataFrame({"end": []}, index=pd.Index([], name="start"))
         with pytest.raises(ValueError):
             CoverageEstimator().downsample_vcf_depths(pilon_vcf, PILON_CHROM, empty)
+
+    def _put_bcftools_on_path(self, script, tmp_path, monkeypatch):
+        """Put a shell script named bcftools first on the PATH."""
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        bcftools = fake_bin / "bcftools"
+        bcftools.write_text(f"#!/bin/sh\n{script}\n")
+        bcftools.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    def test_bcftools_warnings_are_not_errors(self, pilon_vcf, tmp_path, monkeypatch):
+        # Newer bcftools versions warn that Pilon declares MQ as Integer
+        self._put_bcftools_on_path(
+            'echo "[W::bcf_hdr_check_sanity] MQ should be declared as Type=Float" >&2\n'
+            f'exec "{shutil.which("bcftools")}" "$@"',
+            tmp_path, monkeypatch,
+        )
+        assert len(self._sample(pilon_vcf, 1)) == 50
+
+    def test_failed_bcftools_raises(self, pilon_vcf, tmp_path, monkeypatch):
+        self._put_bcftools_on_path('echo "[E::fake] error" >&2\nexit 1', tmp_path, monkeypatch)
+        with pytest.raises(RuntimeError, match="fake"):
+            self._sample(pilon_vcf, 1)
 
 
 class TestAugment:

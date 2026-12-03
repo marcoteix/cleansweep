@@ -289,7 +289,7 @@ class CoverageEstimator:
         ValueError
             If ``gaps`` is empty.
         RuntimeError
-            If bcftools reports an error.
+            If bcftools fails.
         """
 
         gaps = gaps.reset_index()
@@ -327,10 +327,15 @@ class CoverageEstimator:
 
         view_out, view_errors = view.communicate()
 
-        if view_errors:
+        # bcftools also writes warnings to stderr (e.g. newer versions warn
+        # that Pilon declares MQ as Integer), so only the exit code tells if
+        # reading failed
+        if view.returncode != 0:
             raise RuntimeError(
                 f"Reading {str(vcf)} failed. Command: {' '.join(view_cmd)}. Reason: {view_errors}."
             )
+        if view_errors:
+            logging.warning(f"bcftools: {view_errors.strip()}")
 
         # Pick n_lines at random, with a seeded generator for reproducibility
         lines = view_out.splitlines()

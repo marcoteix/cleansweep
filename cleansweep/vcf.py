@@ -56,7 +56,7 @@ CLEANSWEEP_HEADER_LINES = [
     "##INFO=<ID=BC,Number=4,Type=Integer,Description=\"Base counts\">",
     "##INFO=<ID=CSP,Number=1,Type=Float,Description=\"CleanSweep likelihood ratio for a variant being present in the query strain, log transformed\">",
     "##INFO=<ID=RD,Number=1,Type=Integer,Description=\"Reference allele base count\">",
-    "##INFO=<ID=AD,Number=1,Type=Integer,Description=\"Main alternate allele base count\">",
+    "##INFO=<ID=AD,Number=R,Type=Integer,Description=\"Base counts of the REF and ALT alleles\">",
     "##INFO=<ID=PILON,Number=.,Type=String,Description=\"Original Pilon/variant caller FILTER flags, separated by commas\">"
 ]
 
@@ -516,6 +516,11 @@ def format_vcf_header(
             # Update source
             line = f"##source=\"CleanSweep version {__version__}\""
 
+        elif line.startswith(("##INFO=<ID=MQ,", "##INFO=<ID=BQ,")):
+            # Pilon declares these as Integer, but the VCF specification (and
+            # bcftools) expects Float. Integer values are valid floats.
+            line = line.replace("Type=Integer", "Type=Float")
+
         lines.append(line)
 
     # Add descriptors for CleanSweep fields not already declared in the header
@@ -547,6 +552,32 @@ def format_vcf_header(
 
     return "\n".join(lines)
 
+def _allele_depths(record: pd.Series) -> str:
+    """Return the INFO/AD value of a record: its REF and ALT base counts.
+
+    AD has one value per allele (``Number=R``), REF first, as in ``"12,30"``.
+    CleanSweep only knows the base counts of REF and one ALT allele, so the
+    value is missing (``"."``) if either count is missing or if the record
+    does not have exactly one ALT allele.
+
+    Parameters
+    ----------
+    record : pandas.Series
+        A record with an ``alt`` value and, optionally, ``ref_bc`` and
+        ``alt_bc`` values.
+
+    Returns
+    -------
+    str
+        The AD value.
+    """
+    counts = [record.get("ref_bc"), record.get("alt_bc")]
+    one_alt_allele = record["alt"] != "." and "," not in record["alt"]
+
+    if not one_alt_allele or any(pd.isna(count) for count in counts):
+        return "."
+    return ",".join(str(int(count)) for count in counts)
+
 def write_vcf(
     vcf: pd.DataFrame,
     file: File,
@@ -563,7 +594,9 @@ def write_vcf(
       otherwise;
     - INFO gets four extra fields: ``PILON`` (the original FILTER value, with
       multiple flags separated by commas), ``CSP`` (the CleanSweep score,
-      rounded to 3 decimal places), ``RD`` and ``AD`` (REF and ALT base counts).
+      rounded to 3 decimal places), ``RD`` (REF base count) and ``AD`` (REF
+      and ALT base counts, e.g. ``12,30``; ``.`` if unknown or if the record
+      does not have exactly one ALT allele).
 
     Parameters
     ----------
@@ -643,14 +676,7 @@ def write_vcf(
                             not x["ref_bc"] is None
                         ) else "."
                     ),
-                    "AD=" + (
-                        str(int(x.alt_bc))
-                        if (
-                            "alt_bc" in x and \
-                            not pd.isna(x["alt_bc"]) and \
-                            not x["alt_bc"] is None
-                        ) else "."
-                    ),
+                    "AD=" + _allele_depths(x),
                 ]
             ),
             axis = 1
